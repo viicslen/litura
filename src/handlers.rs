@@ -1,0 +1,375 @@
+//! What CEF tells us about pages, forwarded to the shell.
+
+use crate::{
+    address, downloads::PageDownloads, permissions::PagePermissions, settings, settings::Appearance, shell, unloading,
+};
+use cef::*;
+use std::cell::Cell;
+
+thread_local! {
+    static OPEN_BROWSERS: Cell<usize> = const { Cell::new(0) };
+    /// Whether the popup being created asked for its own window. CEF creates it right after `on_before_popup`.
+    static POPUP_WINDOW: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn create_view(url: &str, style: RuntimeStyle) -> Option<BrowserView> {
+    browser_view_create(
+        Some(&mut PageClient::new()),
+        Some(&CefString::from(url)),
+        Some(&BrowserSettings::default()),
+        None,
+        None,
+        Some(&mut PageViewDelegate::new(style)),
+    )
+}
+
+/// Changes the window and what pages see as the preferred color scheme.
+pub fn apply_appearance() {
+    let variant = match settings::current().appearance {
+        Appearance::System => ColorVariant::SYSTEM,
+        Appearance::Light => ColorVariant::LIGHT,
+        Appearance::Dark => ColorVariant::DARK,
+    };
+    if let Some(context) = request_context_get_global_context()
+        && context.chrome_color_scheme_mode() != variant
+    {
+        context.set_chrome_color_scheme(variant, 0);
+    }
+}
+
+fn show_error(frame: &Frame, title: &str, advice: &str, detail: &str) {
+    let detail = detail.replace('&', "&amp;").replace('<', "&lt;");
+    let html = format!(
+        "<!doctype html><meta charset=utf-8><meta name=color-scheme content='light dark'><title>{title}</title>\
+         <body style='font:16px system-ui;max-width:32em;margin:20vh auto;padding:0 16px'>\
+         <h1 style='font-size:24px'>{title}</h1><p>{advice}<p style='opacity:.7'>{detail}"
+    );
+    let url = format!("{}{}", shell::ERROR_PAGE, address::percent_encode(&html));
+    frame.load_url(Some(&CefString::from(url.as_str())));
+}
+
+fn text(value: Option<&CefString>) -> String {
+    value.map(CefString::to_string).unwrap_or_default()
+}
+
+wrap_browser_view_delegate! {
+    struct PageViewDelegate {
+        style: RuntimeStyle,
+    }
+
+    impl ViewDelegate {}
+
+    impl BrowserViewDelegate {
+        fn on_popup_browser_view_created(
+            &self,
+            _browser_view: Option<&mut BrowserView>,
+            popup: Option<&mut BrowserView>,
+            is_devtools: i32,
+        ) -> i32 {
+            let Some(popup) = popup else { return 0 };
+            if is_devtools != 0 || POPUP_WINDOW.get() {
+                return 0;
+            }
+            // Adopting the view, instead of opening its URL again, keeps window.opener working.
+            shell::add_tab(popup.clone(), String::new(), true);
+            1
+        }
+
+        fn browser_runtime_style(&self) -> RuntimeStyle {
+            self.style
+        }
+    }
+}
+
+wrap_client! {
+    struct PageClient;
+
+    impl Client {
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(PageLifeSpan::new())
+        }
+        fn display_handler(&self) -> Option<DisplayHandler> {
+            Some(PageDisplay::new())
+        }
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(PageLoad::new())
+        }
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(PageRequests::new())
+        }
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(PageDownloads::new())
+        }
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(PagePermissions::new())
+        }
+    }
+}
+
+// For the windows that Chromium opens by itself.
+wrap_client! {
+    pub struct ChromeWindowClient;
+
+    impl Client {
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(ChromeWindowLifeSpan::new())
+        }
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(ChromeWindowRequests::new())
+        }
+    }
+}
+
+fn browser_opened() {
+    OPEN_BROWSERS.set(OPEN_BROWSERS.get() + 1);
+}
+
+fn browser_closed() {
+    OPEN_BROWSERS.set(OPEN_BROWSERS.get() - 1);
+    if OPEN_BROWSERS.get() == 0 {
+        quit_message_loop();
+    }
+}
+
+wrap_life_span_handler! {
+    struct ChromeWindowLifeSpan;
+
+    impl LifeSpanHandler {
+        fn on_after_created(&self, _browser: Option<&mut Browser>) {
+            browser_opened();
+        }
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            browser_closed();
+        }
+    }
+}
+
+wrap_request_handler! {
+    struct ChromeWindowRequests;
+
+    impl RequestHandler {
+        /// Closes the window, and opens its page as a tab instead.
+        fn on_before_browse(
+            &self,
+            browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _user_gesture: i32,
+            _is_redirect: i32,
+        ) -> i32 {
+            let (Some(browser), Some(request)) = (browser, request) else { return 0 };
+            let url = CefString::from(&request.url()).to_string();
+            if url.starts_with("devtools://") {
+                return 0;
+            }
+            if !url.starts_with("chrome://new") {
+                shell::open_tab_later(url);
+            }
+            // Closing the browser while it handles this would crash.
+            post_task(ThreadId::UI, Some(&mut CloseWindow::new(browser.clone())));
+            1
+        }
+    }
+}
+
+wrap_task! {
+    struct CloseWindow {
+        browser: Browser,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if let Some(host) = self.browser.host() {
+                host.close_browser(1);
+            }
+        }
+    }
+}
+
+fn is_chrome(browser: &Browser) -> bool {
+    browser.host().is_some_and(|host| host.runtime_style() == RuntimeStyle::CHROME)
+}
+
+wrap_life_span_handler! {
+    struct PageLifeSpan;
+
+    impl LifeSpanHandler {
+        fn on_before_popup(
+            &self,
+            browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _popup_id: i32,
+            target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            _user_gesture: i32,
+            _popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut i32>,
+        ) -> i32 {
+            POPUP_WINDOW.set(target_disposition == WindowOpenDisposition::NEW_POPUP);
+            let from_chrome = browser.is_some_and(|browser| is_chrome(browser));
+            if from_chrome {
+                shell::open_tab_later(text(target_url));
+            }
+            from_chrome as _
+        }
+
+        fn on_after_created(&self, _browser: Option<&mut Browser>) {
+            browser_opened();
+        }
+
+        fn do_close(&self, browser: Option<&mut Browser>) -> i32 {
+            // The default would close the whole window along with this one page.
+            browser.is_some_and(|browser| shell::page_closing(browser)) as _
+        }
+
+        fn on_before_close(&self, browser: Option<&mut Browser>) {
+            if let Some(browser) = browser {
+                shell::page_left(browser);
+            }
+            browser_closed();
+        }
+    }
+}
+
+wrap_display_handler! {
+    struct PageDisplay;
+
+    impl DisplayHandler {
+        fn on_address_change(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
+            if let (Some(browser), Some(frame)) = (browser, frame) && frame.is_main() != 0 {
+                shell::page_url(browser, text(url));
+            }
+        }
+
+        fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {
+            if let Some(browser) = browser {
+                shell::page_title(browser, text(title));
+            }
+        }
+
+        fn on_media_access_change(&self, browser: Option<&mut Browser>, has_video: i32, has_audio: i32) {
+            if let Some(browser) = browser {
+                shell::page_capturing(browser, has_video != 0 || has_audio != 0);
+            }
+        }
+
+        fn on_favicon_urlchange(&self, browser: Option<&mut Browser>, icon_urls: Option<&mut CefStringList>) {
+            let (Some(browser), Some(urls)) = (browser, icon_urls) else { return };
+            let Some(url) = std::mem::take(urls).into_iter().next() else { return };
+            if let Some(host) = browser.host() {
+                let mut done = IconDownloaded::new(browser.clone());
+                host.download_image(Some(&CefString::from(url.as_str())), 1, 32, 0, Some(&mut done));
+            }
+        }
+    }
+}
+
+wrap_download_image_callback! {
+    struct IconDownloaded {
+        browser: Browser,
+    }
+
+    impl DownloadImageCallback {
+        fn on_download_image_finished(&self, _url: Option<&CefString>, _status: i32, image: Option<&mut Image>) {
+            // CEF returns no data unless it can also report the size.
+            let (mut width, mut height) = (0, 0);
+            if let Some(png) = image.and_then(|image| image.as_png(1.0, 1, Some(&mut width), Some(&mut height))) {
+                let mut bytes = vec![0; png.size()];
+                png.data(Some(&mut bytes), 0);
+                shell::page_icon(&self.browser, bytes);
+            }
+        }
+    }
+}
+
+wrap_load_handler! {
+    struct PageLoad;
+
+    impl LoadHandler {
+        fn on_loading_state_change(&self, _browser: Option<&mut Browser>, _loading: i32, _back: i32, _forward: i32) {
+            shell::navigation_changed();
+        }
+
+        fn on_load_start(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _type: TransitionType) {
+            if let (Some(browser), Some(frame)) = (browser, frame) && frame.is_main() != 0 {
+                shell::page_left(browser);
+            }
+        }
+
+        fn on_load_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            error_code: Errorcode,
+            error_text: Option<&CefString>,
+            _failed_url: Option<&CefString>,
+        ) {
+            // Stopped loads and downloads report as aborted.
+            let aborted = error_code == Errorcode::from(sys::cef_errorcode_t::ERR_ABORTED);
+            if let Some(frame) = frame && frame.is_main() != 0 && !aborted {
+                show_error(
+                    frame,
+                    "This Page Didn’t Load",
+                    "Check the address and your connection, then reload the page.",
+                    &text(error_text),
+                );
+            }
+        }
+    }
+}
+
+wrap_request_handler! {
+    struct PageRequests;
+
+    impl RequestHandler {
+        /// Websites from the history belong in normal tabs.
+        fn on_before_browse(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _user_gesture: i32,
+            _is_redirect: i32,
+        ) -> i32 {
+            let (Some(browser), Some(frame), Some(request)) = (browser, frame, request) else { return 0 };
+            let url = CefString::from(&request.url()).to_string();
+            let leaves_chrome = frame.is_main() != 0 && is_chrome(browser) && address::is_web(&url);
+            if leaves_chrome {
+                shell::open_tab_later(url);
+            }
+            leaves_chrome as _
+        }
+
+        fn on_open_urlfrom_tab(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            target_url: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            _user_gesture: i32,
+        ) -> i32 {
+            shell::open_tab(&text(target_url), target_disposition != WindowOpenDisposition::NEW_BACKGROUND_TAB);
+            1
+        }
+
+        fn on_render_process_terminated(
+            &self,
+            browser: Option<&mut Browser>,
+            _status: TerminationStatus,
+            error_code: i32,
+            error_string: Option<&CefString>,
+        ) {
+            let Some(browser) = browser else { return };
+            if error_code == unloading::EXIT_STATUS {
+                shell::page_unloaded(browser);
+            } else if let Some(frame) = browser.main_frame() {
+                show_error(&frame, "This Page Crashed", "Reload the page to open it again.", &text(error_string));
+            }
+        }
+    }
+}

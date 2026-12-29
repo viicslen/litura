@@ -1,4 +1,5 @@
-//! Groups of tabs: those the user makes, or one for each website, depending on the settings.
+//! Groups of tabs: those the user makes, or one for each website, depending on the settings. Tiled tabs form a group of
+//! their own meanwhile, and return to the other one afterwards.
 //!
 //! The tabs of a group always follow each other in `Shell::tabs`. `Shell::arrange` sees to that before each render.
 
@@ -12,6 +13,7 @@ const NEW_GROUP: &str = "New Group";
 pub enum Key {
     Made(u32),
     Site(String),
+    Tiles(u32),
 }
 
 /// The id of a tab, and its group. A tab that is alone on its website has one too, but no header shows for it.
@@ -50,7 +52,11 @@ impl Header {
         let button = button("", "", Action::ToggleGroup(id));
         align_with_bar_icons(&button);
         button.set_font_list(Some(&"system-ui, 12px".into()));
-        let edit = button_with_name("Edit Group", Action::EditGroup(id));
+        let (name, action) = match key {
+            Key::Tiles(_) => ("Untile Tabs", Action::Untile(id)),
+            _ => ("Edit Group", Action::EditGroup(id)),
+        };
+        let edit = button_with_name(name, action);
         remove_tooltip(&edit);
         let edit_pill = Pill::around(&edit, (6, BOX_GAP + 2));
         edit_pill.view.set_visible(0);
@@ -66,7 +72,7 @@ impl Header {
 
     /// Groups by website have their name and color from the website.
     pub fn can_edit(&self) -> bool {
-        matches!(self.key, Key::Made(_))
+        !matches!(self.key, Key::Site(_))
     }
 
     pub fn label(&self, shell: &Shell) -> String {
@@ -77,8 +83,12 @@ impl Header {
     fn accessible_name(&self, shell: &Shell) -> String {
         let count = self.count(shell);
         let tabs = if count == 1 { "tab" } else { "tabs" };
-        let state = if shell.is_collapsed(&self.key) { "collapsed" } else { "expanded" };
-        format!("{}, {count} {tabs}, {state}", shell.group_name(&self.key))
+        let state = match self.key {
+            Key::Tiles(_) => "",
+            _ if shell.is_collapsed(&self.key) => ", collapsed",
+            _ => ", expanded",
+        };
+        format!("{}, {count} {tabs}{state}", shell.group_name(&self.key))
     }
 
     fn count(&self, shell: &Shell) -> usize {
@@ -88,13 +98,19 @@ impl Header {
     pub fn render(&self, shell: &Shell, theme: Theme) {
         self.button.set_accessible_name(Some(&self.accessible_name(shell).as_str().into()));
         // Muted by the group's color, but dark or light enough to read.
-        let color = mix(shell.group_color(&self.key), theme.foreground, 0.55);
+        let color = mix(shell.group_color(&self.key, theme), theme.foreground, 0.55);
         let faint = shell.dragged_item() == Some(Item::Group(self.id));
         let color = fade(color, if faint { 0.6 } else { 1.0 });
         self.button.set_enabled_text_colors(color);
-        let arrow = if shell.is_collapsed(&self.key) { paint::RIGHT } else { paint::DOWN };
-        self.button.set_image(ButtonState::NORMAL, paint::glyph(arrow, color).as_mut());
-        self.edit.set_image(ButtonState::NORMAL, paint::glyph(paint::EDIT, color).as_mut());
+        let is_stacked = |tab: &Tab| tab.tiling.is_some_and(|tiling| tiling.stacked);
+        let (icon, edit) = match self.key {
+            Key::Tiles(id) if shell.tiled(id).any(is_stacked) => (paint::STACKED_TILES, paint::UNTILE),
+            Key::Tiles(_) => (paint::TILES, paint::UNTILE),
+            _ if shell.is_collapsed(&self.key) => (paint::RIGHT, paint::EDIT),
+            _ => (paint::DOWN, paint::EDIT),
+        };
+        self.button.set_image(ButtonState::NORMAL, paint::glyph(icon, color).as_mut());
+        self.edit.set_image(ButtonState::NORMAL, paint::glyph(edit, color).as_mut());
     }
 }
 
@@ -120,7 +136,7 @@ pub fn draw_boxes(shell: &Shell, theme: Theme) {
             rows.push(&tab.row);
         }
         rows.retain(|row| row.height.get() > 0);
-        let color = mix(shell.group_color(&header.key), theme.foreground, 0.1);
+        let color = mix(shell.group_color(&header.key, theme), theme.foreground, 0.1);
         for (index, row) in rows.iter().enumerate() {
             draw(row, Some(color), (index > 0, index + 1 < rows.len()));
         }
@@ -210,20 +226,27 @@ impl Shell {
     fn places(&self) -> Vec<Place> {
         let site = |tab: &Tab| address::is_web(&tab.page.url).then(|| Key::Site(history::site(&tab.page.url).into()));
         let by_site = settings::current().group_by_site;
-        self.tabs.iter().map(|tab| (tab.id, if by_site { site(tab) } else { tab.group.map(Key::Made) })).collect()
+        let group = |tab: &Tab| if by_site { site(tab) } else { tab.group.map(Key::Made) };
+        // One that is left alone keeps its tiling, for when the others are reopened.
+        let tiling = |tab: &Tab| tab.tiling.filter(|tiling| self.tiled(tiling.id).count() > 1);
+        let tiles = |tab: &Tab| tiling(tab).map(|tiling| Key::Tiles(tiling.id));
+        self.tabs.iter().map(|tab| (tab.id, tiles(tab).or_else(|| group(tab)))).collect()
     }
 
     fn is_collapsed(&self, key: &Key) -> bool {
         match key {
             Key::Made(id) => self.groups.iter().any(|group| group.id == *id && group.collapsed),
             Key::Site(site) => self.collapsed_sites.contains(site),
+            Key::Tiles(_) => false,
         }
     }
 
-    fn group_color(&self, key: &Key) -> u32 {
+    fn group_color(&self, key: &Key, theme: Theme) -> u32 {
         let index = match key {
             Key::Made(id) => self.groups.iter().find(|group| group.id == *id).map_or(0, |group| group.color),
             Key::Site(site) => site.bytes().fold(0, |sum, byte| sum * 31 % 1009 + byte as usize),
+            // Like the outline of the active tile.
+            Key::Tiles(_) => return theme.accent,
         };
         COLORS[index % COLORS.len()].1
     }
@@ -244,6 +267,7 @@ impl Shell {
         match key {
             Key::Made(id) => self.groups.iter().find(|group| group.id == *id).map_or("", |group| &group.name),
             Key::Site(site) => site,
+            Key::Tiles(_) => "Tiles",
         }
     }
 
@@ -262,7 +286,13 @@ impl Shell {
 
     fn set_places(&mut self, places: Vec<Place>) {
         self.tabs.sort_by_key(|tab| places.iter().position(|(id, _)| *id == tab.id));
+        let tilings: Vec<Tiling> = self.tabs.iter().filter_map(|tab| tab.tiling).collect();
         for (tab, (_, key)) in self.tabs.iter_mut().zip(places) {
+            let tiling = if let Some(Key::Tiles(id)) = key { Some(id) } else { None };
+            if tab.tiling.map(|old| old.id) != tiling {
+                let joined = tilings.iter().find(|other| Some(other.id) == tiling);
+                tab.tiling = joined.map(|joined| Tiling { share: Tiling::SHARE, ..*joined });
+            }
             // Groups by website leave alone what the user made.
             match key {
                 Some(Key::Made(id)) => tab.group = Some(id),
@@ -323,7 +353,8 @@ fn dropped(mut places: Vec<Place>, item: Spot, target: Spot, by_site: bool) -> V
         Spot::End => None,
     };
     let inside = to.is_some_and(|to| members(&places, from).contains(&to));
-    if whole || by_site && !inside {
+    let is_tiled = |index: usize| matches!(places[index].1, Some(Key::Tiles(_)));
+    if whole || by_site && !inside && !is_tiled(from) && !to.is_some_and(is_tiled) {
         // A website's tabs stay together, so one that leaves takes the others along.
         if !inside {
             let end = places.len();
@@ -348,6 +379,12 @@ fn rallied(mut places: Vec<Place>, id: u32, picked: &[u32]) -> Vec<Place> {
     places.retain(|(other, _)| !picked.contains(other));
     places.splice(to..to, picked.iter().map(|id| (*id, key.clone())));
     gathered(places)
+}
+
+/// Whether no tiling has more tabs than can show together.
+fn fits(places: &[Place]) -> bool {
+    let count = |key: &Option<Key>| places.iter().filter(|(_, other)| other == key).count();
+    places.iter().all(|(_, key)| !matches!(key, Some(Key::Tiles(_))) || count(key) <= tiles::TILES)
 }
 
 /// Moves a tab by one place, which can also be into or out of a group.
@@ -375,7 +412,7 @@ pub fn render() {
     };
     let places = shell.places();
     let has_header = |index: usize| match places[index].1 {
-        Some(Key::Made(_)) => true,
+        Some(Key::Made(_) | Key::Tiles(_)) => true,
         Some(Key::Site(_)) => members(&places, index).len() > 1,
         None => false,
     };
@@ -452,7 +489,9 @@ pub fn drop_on(item: Item, target: Item) {
             if let Some(id) = dragged.filter(|_| !picked.is_empty()) {
                 places = rallied(places, id, &picked);
             }
-            shell.set_places(places);
+            if fits(&places) {
+                shell.set_places(places);
+            }
         }
     });
     super::render();
@@ -464,13 +503,25 @@ pub fn move_active(step: isize) {
             return;
         };
         let by_site = settings::current().group_by_site;
-        let places = stepped(shell.places(), at, step, by_site, |key| shell.is_collapsed(key));
+        let is_closed = |key: &Key| matches!(key, Key::Tiles(_)) || shell.is_collapsed(key);
+        let places = stepped(shell.places(), at, step, by_site, is_closed);
         shell.set_places(places);
     });
     super::render();
 }
 
+/// A click on a header. Tiles don't collapse, but show.
 pub fn toggle(id: u32) {
+    let tile = SHELL.with_borrow(|shell| {
+        let Key::Tiles(tiling) = shell.header(id)?.key else { return None };
+        shell.tiled(tiling).map(|tab| tab.id).next()
+    });
+    if let Some(tile) = tile {
+        if !SHELL.with_borrow(|shell| shell.shown_ids().contains(&tile)) {
+            select_tab(tile);
+        }
+        return;
+    }
     update(|shell| match shell.header(id).map(|header| header.key.clone()) {
         Some(Key::Made(id)) => {
             shell.groups.iter_mut().filter(|group| group.id == id).for_each(|group| group.collapsed = !group.collapsed);
@@ -479,17 +530,31 @@ pub fn toggle(id: u32) {
             shell.collapsed_sites.retain(|other| *other != site);
         }
         Some(Key::Site(site)) => shell.collapsed_sites.push(site),
-        None => {}
+        Some(Key::Tiles(_)) | None => {}
     });
     super::render();
 }
 
-/// Puts the selected tabs into a group of their own.
+/// Shows the tabs below a header one at a time again.
+pub fn untile(id: u32) {
+    update(|shell| {
+        let Some(Key::Tiles(tiling)) = shell.header(id).map(|header| header.key.clone()) else { return };
+        let is_tiled = |tab: &&mut Tab| tab.tiling.is_some_and(|other| other.id == tiling);
+        shell.tabs.iter_mut().filter(is_tiled).for_each(|tab| tab.tiling = None);
+    });
+    super::render();
+    focus_page();
+}
+
+/// Puts the selected tabs into a group of their own. They stop being tiles, which would be another group.
 pub fn add() {
     let group = update(|shell| {
         let id = shell.next_id();
         let selection = shell.selection();
-        shell.tabs.iter_mut().filter(|tab| selection.contains(&tab.id)).for_each(|tab| tab.group = Some(id));
+        shell.tabs.iter_mut().filter(|tab| selection.contains(&tab.id)).for_each(|tab| {
+            tab.group = Some(id);
+            tab.tiling = None;
+        });
         shell.selected.clear();
         let uses = |color: &usize| shell.groups.iter().filter(|group| group.color == *color).count();
         let color = (0..COLORS.len()).min_by_key(uses).unwrap_or_default();
@@ -625,6 +690,22 @@ mod tests {
         assert_eq!(drop("aa..", Spot::Tab(0), Spot::Tab(3)), "1a 2. 3. 0.");
         assert_eq!(drop("aa..", Spot::Tab(0), Spot::End), "1a 2. 3. 0.");
         assert_eq!(drop("...", Spot::Tab(2), Spot::Tab(0)), "2. 0. 1.");
+    }
+
+    #[test]
+    fn tiles_take_and_release_single_tabs() {
+        let tiled = |groups: &str| {
+            let tiles = |(id, key)| (id, if key == Some(Key::Site("t".into())) { Some(Key::Tiles(1)) } else { key });
+            places(groups).into_iter().map(tiles).collect::<Vec<_>>()
+        };
+        for by_site in [false, true] {
+            let drop = |groups, item, target| dropped(tiled(groups), item, target, by_site);
+            assert_eq!(drop("tta", Spot::Tab(2), Spot::Tab(0)), [2, 0, 1].map(|id| (id, Some(Key::Tiles(1)))));
+            let left = drop("ttt.", Spot::Tab(0), Spot::Tab(3));
+            assert_eq!(left.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [1, 2, 3, 0]);
+            assert_eq!(left[3].1, None);
+        }
+        assert!(fits(&tiled("tttt.aaaaa")) && !fits(&tiled("ttttt")));
     }
 
     #[test]

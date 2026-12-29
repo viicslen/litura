@@ -13,12 +13,36 @@ pub struct Group {
     pub color: usize,
 }
 
+/// How a tab shows together with others.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tiling {
+    /// The same for all tabs that show together.
+    pub id: u32,
+    /// The tab's part of the space, compared with the parts of the others.
+    pub share: i32,
+    /// Whether the tabs lie below each other. The same for all of them.
+    pub stacked: bool,
+}
+
+impl Tiling {
+    pub const SHARE: i32 = 1000;
+    /// Sizes get multiplied with shares, which must not overflow.
+    const MOST: i32 = 10 * Self::SHARE;
+
+    fn read(text: &str) -> Option<Self> {
+        let mut parts = text.split(' ');
+        let (id, share) = (parts.next()?.parse().ok()?, parts.next()?.parse::<i32>().ok()?);
+        Some(Self { id, share: share.clamp(1, Self::MOST), stacked: parts.next() == Some("stacked") })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Saved {
     pub url: String,
     pub title: String,
     pub active: bool,
     pub group: Option<u32>,
+    pub tiling: Option<Tiling>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -35,19 +59,23 @@ impl Saved {
         let returns = address::is_web(url) || url.starts_with("file://") || pages::Page::at(url).is_some();
         // Neither may contain what separates them in the file.
         let clean = |text: &str| text.replace(char::is_control, " ");
-        returns.then(|| Self { url: clean(url), title: clean(title), active, group: None })
+        returns.then(|| Self { url: clean(url), title: clean(title), active, group: None, tiling: None })
     }
 }
 
-/// One tab per line, with its group at the end. A star marks the active one. Lines without a tab character are about
-/// groups, and older versions skip them.
+/// One tab per line, with its group at the end and then how it's tiled. A star marks the active one. Lines without a
+/// tab character are about groups, and older versions skip them.
 pub fn write(session: &Session) -> String {
     let group = |Group { id, name, collapsed, color }: &Group| {
         format!("group {id} {}:{color} {name}\n", if *collapsed { "collapsed" } else { "expanded" })
     };
     let site = |site: &String| format!("collapsed {site}\n");
-    let tab = |Saved { url, title, active, group }: &Saved| {
-        let group = group.map(|id| format!("\t{id}")).unwrap_or_default();
+    let tab = |Saved { url, title, active, group, tiling }: &Saved| {
+        let group = group.map(|id| id.to_string()).unwrap_or_default();
+        let tiling = tiling
+            .map(|Tiling { id, share, stacked }| format!("\t{id} {share}{}", if stacked { " stacked" } else { "" }));
+        let tiling = tiling.unwrap_or_default();
+        let group = if group.is_empty() && tiling.is_empty() { group } else { format!("\t{group}{tiling}") };
         format!("{}{url}\t{title}{group}\n", if *active { "*" } else { "" })
     };
     let groups = session.groups.iter().map(group);
@@ -69,8 +97,10 @@ fn read(text: &str) -> Session {
         if let Some((url, title)) = line.split_once('\t') {
             let (active, url) = url.strip_prefix('*').map_or((false, url), |url| (true, url));
             let (title, group) = title.split_once('\t').unwrap_or((title, ""));
+            let (group, tiling) = group.split_once('\t').unwrap_or((group, ""));
+            let (group, tiling) = (group.parse().ok(), Tiling::read(tiling));
             let saved = Saved::new(url, title, active);
-            session.tabs.extend(saved.map(|saved| Saved { group: group.parse().ok(), ..saved }));
+            session.tabs.extend(saved.map(|saved| Saved { group, tiling, ..saved }));
         } else if let Some(group) = line.strip_prefix("group ") {
             session.groups.extend(read_group(group));
         } else if let Some(site) = line.strip_prefix("collapsed ") {
@@ -98,8 +128,12 @@ mod tests {
 
     #[test]
     fn tabs_survive_saving() {
+        let tiling = Tiling { id: 7, share: 1500, stacked: true };
+        let saved = |title| Saved::new("https://a.b/c d", title, false).unwrap();
         let tabs = vec![
-            Saved { group: Some(7), ..Saved::new("https://a.b/c d", "Two\tparts\nhere", false).unwrap() },
+            Saved { group: Some(7), ..saved("Two\tparts\nhere") },
+            Saved { group: Some(7), tiling: Some(tiling), ..saved("") },
+            Saved { tiling: Some(Tiling { stacked: false, ..tiling }), ..saved("") },
             Saved::new("litura://history/", "", true).unwrap(),
         ];
         assert_eq!(tabs[0].title, "Two parts here");
@@ -120,5 +154,7 @@ mod tests {
         let group = Group { id: 5, name: "Work".into(), collapsed: true, color: 0 };
         assert_eq!(read("group 5 collapsed Work\n").groups, [group]);
         assert_eq!(read("https://a.b\tkept\tx\n").tabs[0].group, None);
+        assert_eq!(read("https://a.b\tkept\t\t1 2000000000\n").tabs[0].tiling.unwrap().share, Tiling::MOST);
+        assert_eq!(read("https://a.b\tkept\t2\tx\n").tabs[0].tiling, None);
     }
 }

@@ -1,0 +1,284 @@
+<!doctype html>
+<!-- The tab list in the sidebar. src/shell/tab_list.rs sends it the rows and runs its commands. -->
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; img-src data:">
+<title>Tabs</title>
+<style>
+  * { box-sizing: border-box; }
+  html { height: 100%; scrollbar-width: none; }
+  body {
+    margin: 0; overflow-x: hidden; background: var(--back); color: var(--ink);
+    font: 14px system-ui, sans-serif; user-select: none; cursor: default;
+    --ease: 165ms cubic-bezier(.16, 1, .3, 1);
+  }
+  body:not(.ready) { visibility: hidden; }
+  button { all: unset; box-sizing: border-box; }
+  svg, img { flex: none; width: 16px; height: 16px; }
+  svg { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  .row { position: relative; width: 100vw; height: 40px; padding: 2px 6px; transition: width var(--ease); }
+  body:not(.open) .row { width: 48px; }
+  .grouped { padding-inline: 9px; }
+  .group { height: 34px; padding-block: 5px; color: var(--row-ink); font-size: 12px; }
+  /* The part of the group's box behind this row. */
+  .grouped::before {
+    content: ""; position: absolute; inset: 0 6px; pointer-events: none;
+    background: color-mix(in srgb, var(--box) 14%, transparent);
+    border: solid color-mix(in srgb, var(--box) 45%, transparent); border-width: 0 1px;
+  }
+  .group::before { top: 3px; border-top-width: 1px; border-radius: 10px 10px 0 0; }
+  .last::before { border-bottom-width: 1px; border-bottom-left-radius: 10px; border-bottom-right-radius: 10px; }
+  .pill {
+    position: relative; display: flex; align-items: center; height: 100%; border-radius: 10px; overflow: hidden;
+    border: 1px solid transparent; transition: background var(--ease);
+    --chosen: var(--selected); --light: 0%;
+    background: color-mix(in srgb, var(--ink) var(--light), var(--fill, transparent));
+  }
+  .grouped .pill { --chosen: color-mix(in srgb, var(--box) 40%, transparent); }
+  .pill:hover { --light: 8%; }
+  .pill:active { --light: 16%; }
+  .shown .pill { --fill: color-mix(in srgb, var(--chosen) 40%, transparent); }
+  .active .pill { --fill: var(--chosen); }
+  .picked .pill { --fill: color-mix(in srgb, var(--chosen) 50%, transparent); border-color: var(--box, var(--accent)); }
+  .main { flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 12px; padding-left: 9px; }
+  .grouped .main { padding-left: 6px; }
+  .name { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .faint .name { opacity: .6; }
+  .asks .main svg { color: var(--accent); }
+  .small { display: grid; place-items: center; width: 24px; height: 24px; margin-right: 5px; border-radius: 7px; }
+  .grouped .small { margin-right: 2px; }
+  .small:hover { background: color-mix(in srgb, var(--ink) 12%, transparent); }
+  body:not(.open) .small { visibility: hidden; }
+  /* The free place for what the user drags. */
+  .vacant .pill {
+    border: 1px solid color-mix(in srgb, var(--box, var(--accent)) 70%, transparent);
+    background: color-mix(in srgb, var(--box, var(--accent)) 12%, transparent);
+  }
+  .vacant .pill > * { visibility: hidden !important; }
+  /* Follows the pointer. A tab leaves the box of its group behind, unless the whole group moves. */
+  .hand { position: fixed; z-index: 1; left: 0; pointer-events: none; }
+  .hand .pill { --fill: color-mix(in srgb, var(--selected) 70%, var(--back)); box-shadow: 0 4px 14px #0005; }
+  .hand:not(.whole) .row::before { display: none; }
+  .hand:not(.whole) .row:only-child .pill { transform: scale(1.02) rotate(1deg); }
+  .dragging { cursor: grabbing; }
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; }
+    .hand .pill { transform: none !important; }
+  }
+</style>
+<body>
+<main></main>
+<script src="/page.js"></script>
+<script>
+  const list = document.querySelector('main');
+  const still = matchMedia('(prefers-reduced-motion: reduce)');
+  const elements = new Map();
+  const icons = new Map();
+  let open = false;
+  let rows = [];
+  // What the pointer drags, and the copy of it that follows the pointer.
+  let drag, hand;
+
+  const svg = path => {
+    const element = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    element.setAttribute('viewBox', '0 0 16 16');
+    element.appendChild(document.createElementNS(element.namespaceURI, 'path')).setAttribute('d', path);
+    return element;
+  };
+  const CLOSE = 'M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5';
+  const keyOf = row => row.kind + row.id;
+
+  const drawIcon = (element, row) => {
+    const png = row.kind === 'tab' && !row.asks && !(row.sound && !open) && icons.get(row.id);
+    const wanted = png || (row.sound && !open && !row.asks ? row.sound : row.glyph);
+    if (element.icon === wanted) return;
+    element.icon = wanted;
+    const icon = png ? Object.assign(new Image(), { src: 'data:image/png;base64,' + png, alt: '', draggable: false }) : svg(wanted);
+    element.querySelector('.main').firstChild.replaceWith(icon);
+  };
+  const small = (pill, name, command, path) => {
+    const button = add(pill, 'button', 'small');
+    button.setAttribute('aria-label', name);
+    button.dataset.command = command;
+    button.append(svg(path));
+  };
+  const draw = (row, next) => {
+    let element = elements.get(keyOf(row));
+    if (!element) {
+      element = document.createElement('div');
+      const main = add(add(element, 'div', 'pill'), 'button', 'main');
+      main.append(svg(row.glyph));
+      add(main, 'span', 'name');
+      elements.set(keyOf(row), element);
+    }
+    const grouped = row.color !== '';
+    const last = grouped && (next?.color !== row.color || next.kind === 'group');
+    const flags = { active: row.active, shown: row.shown, picked: row.picked, faint: row.faint, asks: row.asks, vacant: row.lifted, grouped, last };
+    element.className = ['row', row.kind, ...Object.keys(flags).filter(name => flags[name])].join(' ');
+    element.row = row;
+    if (grouped) element.style.setProperty('--box', row.color); else element.style.removeProperty('--box');
+    element.style.setProperty('--row-ink', row.ink ?? '');
+    element.querySelector('.name').textContent = row.name;
+    const main = element.querySelector('.main');
+    main.setAttribute('aria-label', row.label ?? (row.picked ? row.name + ', selected' : row.name));
+    if (row.active) main.setAttribute('aria-current', 'true'); else main.removeAttribute('aria-current');
+    if (row.kind === 'group' && !row.untiles) main.setAttribute('aria-expanded', row.open);
+    drawIcon(element, row);
+    const pill = element.firstChild;
+    const buttons = JSON.stringify([row.sound, row.muted, row.edit]);
+    if (element.buttons !== buttons) {
+      element.buttons = buttons;
+      pill.querySelectorAll('.small').forEach(button => button.remove());
+      if (row.sound) small(pill, row.muted ? 'Unmute Tab' : 'Mute Tab', 'mute', row.sound);
+      if (row.edit) small(pill, row.untiles ? 'Untile Tabs' : 'Edit Group', 'edit', row.edit);
+      if (row.kind === 'tab') small(pill, 'Close Tab', 'close', CLOSE);
+    }
+    return element;
+  };
+
+  const topOf = element => element.getBoundingClientRect().top + scrollY;
+  // Changes the list, and lets each row slide from where it was.
+  const glide = change => {
+    const before = new Map([...elements].map(([key, element]) => [key, topOf(element)]));
+    const dropped = hand && !rows.some(row => row.lifted);
+    if (dropped) hand.childNodes.forEach(copy => before.set(copy.key, topOf(copy)));
+    elements.forEach(element => element.glide?.cancel());
+    change();
+    if (dropped) putDown();
+    if (still.matches) return;
+    const ways = [...elements].map(([key, element]) => [element, before.has(key) ? before.get(key) - topOf(element) : undefined]);
+    for (const [element, way] of ways) {
+      const from = way === undefined ? { opacity: 0 } : { transform: `translateY(${way}px)` };
+      if (way !== 0) element.glide = element.animate([from, {}], { duration: 165, easing: 'cubic-bezier(.16, 1, .3, 1)' });
+    }
+  };
+  const pickUp = () => {
+    const lifted = rows.filter(row => row.lifted).map(row => elements.get(keyOf(row))).filter(Boolean);
+    hand = document.createElement('div');
+    hand.className = 'hand' + (drag.row.kind === 'group' ? ' whole' : '');
+    hand.append(...lifted.map(element => Object.assign(element.cloneNode(true), { key: keyOf(element.row) })));
+    document.body.append(hand);
+    document.body.classList.add('dragging');
+    follow();
+  };
+  const putDown = () => {
+    hand.remove();
+    hand = drag = undefined;
+    document.body.classList.remove('dragging');
+  };
+
+  let activeId;
+  window.show = (isOpen, [back, ink, selected, accent], newRows) => {
+    const style = document.body.style;
+    Object.entries({ back, ink, selected, accent }).forEach(([name, color]) => style.setProperty('--' + name, color));
+    open = isOpen;
+    rows = newRows;
+    if (drag?.moving && !hand && rows.some(row => row.lifted)) pickUp();
+    const change = () => {
+      document.body.classList.toggle('open', open);
+      const drawn = rows.map((row, index) => draw(row, rows[index + 1]));
+      const keys = new Set(rows.map(keyOf));
+      for (const [key, element] of elements) {
+        if (keys.has(key)) continue;
+        element.remove();
+        elements.delete(key);
+      }
+      // Rows that stay in place keep their state under the pointer.
+      let place = list.firstChild;
+      for (const element of drawn) {
+        if (element === place) place = place.nextSibling;
+        else list.insertBefore(element, place);
+      }
+      const active = rows.find(row => row.active)?.id;
+      if (active !== activeId) elements.get('tab' + active)?.scrollIntoView({ block: 'nearest' });
+      activeId = active;
+      const editing = rows.find(row => row.editing);
+      if (editing) {
+        const element = elements.get(keyOf(editing));
+        element.scrollIntoView({ block: 'nearest' });
+        send('edited', Math.round(element.offsetTop - scrollY));
+      }
+    };
+    if (document.body.classList.contains('ready')) glide(change); else change();
+    document.body.classList.add('ready');
+  };
+  window.icons = pairs => {
+    pairs.forEach(([id, png]) => png ? icons.set(id, png) : icons.delete(id));
+    elements.forEach(element => drawIcon(element, element.row));
+  };
+
+  const rowAt = event => event.target.closest?.('.row');
+  document.documentElement.addEventListener('mouseenter', () => send('hover', 1));
+  document.documentElement.addEventListener('mouseleave', () => send('hover', 0));
+  addEventListener('mouseover', event => {
+    const name = event.target.closest?.('.main')?.querySelector('.name');
+    if (name) name.parentNode.title = open && name.scrollWidth > name.clientWidth ? name.textContent : '';
+  });
+  addEventListener('contextmenu', event => {
+    event.preventDefault();
+    const row = rowAt(event)?.row ?? { kind: 'space', id: 0 };
+    send('menu', row.kind, row.id, event.clientX, event.clientY);
+  });
+  // Otherwise it would zoom the list.
+  addEventListener('wheel', event => event.ctrlKey && event.preventDefault(), { passive: false });
+  // Otherwise the middle button starts to scroll.
+  addEventListener('mousedown', event => event.button === 1 && event.preventDefault());
+  addEventListener('auxclick', event => {
+    const row = rowAt(event)?.row;
+    if (event.button === 1 && row?.kind === 'tab') send('close', row.id);
+  });
+  addEventListener('click', event => {
+    const row = rowAt(event)?.row;
+    if (!row) return;
+    const command = event.target.closest('[data-command]')?.dataset.command;
+    if (command) send(command, row.id);
+    else if (row.kind === 'group') send('toggle', row.id);
+    else send('select', row.id, (event.shiftKey ? 's' : '') + (event.ctrlKey ? 'c' : '') || '-');
+  });
+
+  const DRAG_START = 5;
+  const SCROLL_EDGE = 40;
+  const follow = () => {
+    const { row, at, grip, height } = drag;
+    const top = at.y - grip;
+    if (hand) hand.style.top = top - ([...hand.childNodes].find(copy => copy.key === keyOf(row))?.offsetTop ?? 0) + 'px';
+    send('drag', Math.round(at.x), Math.round(at.y), Math.round(top + height / 2 + scrollY));
+  };
+  const scrollAtEdges = () => {
+    if (!drag?.moving) return;
+    const { x, y } = drag.at;
+    const way = y < SCROLL_EDGE ? y - SCROLL_EDGE : Math.max(0, y - innerHeight + SCROLL_EDGE);
+    if (way && x >= 0 && x < innerWidth) scrollBy(0, way / 4);
+    requestAnimationFrame(scrollAtEdges);
+  };
+  addEventListener('scroll', () => drag?.moving && follow());
+  addEventListener('pointerdown', event => {
+    const element = rowAt(event);
+    drag = undefined;
+    if (event.button !== 0 || event.pointerType === 'touch' || !element || event.target.closest('[data-command]')) return;
+    const { top, height } = element.getBoundingClientRect();
+    drag = { row: element.row, x: event.clientX, y: event.clientY, grip: event.clientY - top, height };
+  });
+  addEventListener('pointermove', event => {
+    if (!drag || !(event.buttons & 1)) return;
+    drag.at = { x: event.clientX, y: event.clientY };
+    if (!drag.moving) {
+      if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < DRAG_START) return;
+      // The rows can change on the way, so the page catches the pointer. That also keeps the drag from ending in a click.
+      document.documentElement.setPointerCapture(event.pointerId);
+      drag.moving = true;
+      send('lift', drag.row.kind, drag.row.id);
+      requestAnimationFrame(scrollAtEdges);
+    }
+    follow();
+  });
+  // The shell then sends the rows, which puts down what is in the hand.
+  const release = keep => {
+    if (drag?.moving) send('drop', keep);
+    drag = undefined;
+  };
+  addEventListener('pointerup', () => release(1));
+  addEventListener('pointercancel', () => release(0));
+
+  send('ready');
+</script>

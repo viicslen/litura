@@ -41,9 +41,10 @@ Pages from your history come first, then searches from Google, DuckDuckGo, Brave
 - **Passwords.** Litura offers to save them after you sign in, and fills one in when you pick the account.
 - **Private windows.** Litura forgets what you do in one. The data stays in memory until you close it, and only downloaded files remain.
 - **Tabs that come back.** Litura opens with the tabs you had, and loads each one when you select it. Drag tabs to sort them, and mute the ones that play sound.
-- **Tab groups.** The folder button above the tabs starts a group with the current tab. Select more with <kbd>Ctrl</kbd> or <kbd>Shift</kbd> and a click, and the ⋯ button in its place groups, tiles or closes them. Drag tabs onto a group to add them, and select its name to collapse it. The pencil changes its name and color. Litura can also group tabs by website, which you choose in the settings.
+- **Right-click menus.** Right-click a tab, a group, several selected tabs or the empty space below them for everything you can do there. A middle click closes a tab.
+- **Tab groups.** The folder button above the tabs starts a group with the current tab. Select more with <kbd>Ctrl</kbd> or <kbd>Shift</kbd> and a click, then right-click them or use the ⋯ button to group, tile or close them. Drag tabs onto a group to add them, and select its name to collapse it. The pencil changes its name and color. Litura can also group tabs by website, which you choose in the settings.
 - **Less memory.** Pages you haven't used for 30 minutes are unloaded. Pages that play media or contain typed text stay loaded.
-- **Tiled tabs.** Up to four tabs show side by side or below each other. Select them, open the ⋯ menu and choose **Tile Tabs**. You can also drag a tab onto the page, to the place where it should show, or right-click a link and open it in a new tile. Tiled tabs share a box in the tab list, like a group. Drag tabs into or out of it, or use the button in its header to stop tiling. Drag the edge between tiles to resize them, and use the button in the top bar to stack them. Tiles come back together after a restart.
+- **Tiled tabs.** Up to four tabs show side by side or below each other. Select them, right-click and choose **Tile Tabs**. You can also drag a tab onto the page, to the place where it should show, or right-click a link and open it in a new tile. Tiled tabs share a box in the tab list, like a group. Drag tabs into or out of it, or use the button in its header to stop tiling. Drag the edge between tiles to resize them, and use the button in the top bar to stack them. Tiles come back together after a restart.
 - **Hardware acceleration.** Pages are drawn and videos decoded on the graphics card, when its driver supports it. NVIDIA cards need `nvidia-vaapi-driver` for videos.
 - **Downloads and permission prompts** in the same style as the rest.
 - **Light and dark**, following the system or fixed.
@@ -178,11 +179,12 @@ To open a page at the start, add its address: `target/release/litura https://exa
 
 ## How it's built
 
-The interface is made of CEF's native views, so there's no web page behind the tabs and panels. The pages above are small HTML files compiled into the program, and websites can't open them.
+The interface is made of CEF's native views, except for the tab list. That one is a small web page, because CEF doesn't report right clicks on native views. It and the pages above are HTML files compiled into the program, and websites can't open them.
 
 | Path | Contents |
 | --- | --- |
 | [`src/shell.rs`](src/shell.rs) | The window: tabs, panels, address bar and shortcuts |
+| [`src/shell/tab_list.rs`](src/shell/tab_list.rs) | The tab list and its menus |
 | [`src/pages.rs`](src/pages.rs), [`src/pages/`](src/pages) | The browser's own pages |
 | [`src/internal.rs`](src/internal.rs) | Asks Chromium for what only it knows |
 | [`src/settings.rs`](src/settings.rs) | Every setting and its default |

@@ -130,24 +130,6 @@ wrap_window_delegate! {
     }
 }
 
-wrap_keyboard_handler! {
-    struct PageKeys;
-
-    impl KeyboardHandler {
-        /// Comes before the page, which could keep the key from the window.
-        fn on_pre_key_event(
-            &self,
-            _browser: Option<&mut Browser>,
-            event: Option<&KeyEvent>,
-            _os_event: Option<&mut sys::XEvent>,
-            _is_keyboard_shortcut: Option<&mut i32>,
-        ) -> i32 {
-            event.iter().for_each(|event| shell::keys_held(event.modifiers));
-            0
-        }
-    }
-}
-
 wrap_client! {
     struct PageClient;
 
@@ -178,9 +160,6 @@ wrap_client! {
         }
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
             Some(PageMenu::new())
-        }
-        fn keyboard_handler(&self) -> Option<KeyboardHandler> {
-            Some(PageKeys::new())
         }
         fn find_handler(&self) -> Option<FindHandler> {
             Some(PageFind::new())

@@ -30,6 +30,7 @@ pub enum Page {
     ClearData,
     Passwords,
     Permissions,
+    Tabs,
 }
 
 /// What one of Chromium's own pages has to run.
@@ -49,6 +50,7 @@ impl Page {
             Self::ClearData => "litura://clear-data/",
             Self::Passwords => "litura://passwords/",
             Self::Permissions => "litura://permissions/",
+            Self::Tabs => "litura://tabs/",
         }
     }
 
@@ -62,6 +64,7 @@ impl Page {
             Self::ClearData,
             Self::Passwords,
             Self::Permissions,
+            Self::Tabs,
         ]
         .into_iter()
         .find(|page| url.starts_with(page.url()))
@@ -77,13 +80,14 @@ impl Page {
             Self::ClearData => paint::TRASH,
             Self::Passwords => paint::KEY,
             Self::Permissions => paint::LOCK,
+            Self::Tabs => paint::PAGE,
         }
     }
 
     /// The script for a command of a page that only passes on what Chromium answers. They all know `list`.
     pub fn script(self, command: &str, values: &[String]) -> Option<Script> {
         match self {
-            Self::Settings | Self::History => None,
+            Self::Settings | Self::History | Self::Tabs => None,
             Self::Bookmarks => bookmarks::script(command, values),
             Self::Downloads => downloads::script(command, values),
             Self::Extensions => extensions::script(command, values),
@@ -103,6 +107,7 @@ impl Page {
             Self::ClearData => include_str!("pages/clear-data.html"),
             Self::Passwords => include_str!("pages/passwords.html"),
             Self::Permissions => include_str!("pages/permissions.html"),
+            Self::Tabs => include_str!("pages/tabs.html"),
         }
     }
 }
@@ -137,6 +142,8 @@ pub struct ListedApp {
 pub enum Command {
     /// Passed on to one of Chromium's own pages, with the values.
     Ask(Page, String, Vec<String>),
+    /// From the tab list, which `tab_list::run` checks.
+    Tabs(Vec<String>),
     Choose {
         row: usize,
         option: usize,
@@ -158,6 +165,9 @@ pub enum Command {
 }
 
 fn command(page: Page, text: &str) -> Option<Command> {
+    if page == Page::Tabs {
+        return Some(Command::Tabs(text.split('/').map(address::percent_decode).collect()));
+    }
     let mut parts = text.split('/');
     let name = parts.next()?;
     if page == Page::Downloads && matches!(name, "file" | "folder") {
@@ -199,7 +209,7 @@ pub fn delete_script(url: &str, seen: i64) -> String {
     )
 }
 
-fn base64(png: &[u8]) -> String {
+pub fn base64(png: &[u8]) -> String {
     CefString::from(&base64_encode(Some(png))).to_string()
 }
 
@@ -331,6 +341,7 @@ mod tests {
         }
         assert_eq!(command(Page::Downloads, "folder/7"), Some(Command::OpenDownload { id: 7, in_folder: true }));
         assert_eq!(command(Page::Downloads, "file/..%2Fa"), None);
+        assert_eq!(command(Page::Tabs, "close/7"), Some(Command::Tabs(vec!["close".into(), "7".into()])));
         assert_eq!(
             command(Page::Passwords, "add/a%2Fb/%22"),
             Some(Command::Ask(Page::Passwords, "add".into(), vec!["a/b".into(), "\"".into()]))

@@ -1,6 +1,6 @@
 # Litura
 
-A light personal browser: Rust, Chromium's engine through CEF, and an interface of native views.
+A light personal browser: Rust, Chromium's engine through CEF, and an interface of native views. Only the tab list is a web page.
 
 ## Settings review
 
@@ -32,5 +32,6 @@ The review is done when your final reply names the outcome for each of those beh
 The user wants their own interface for every major page of Chromium. They live in `src/pages/`, under `litura://` addresses, and `src/pages.rs` explains how they talk to the shell.
 
 - Pages send commands as a request (`send` in `src/pages/page.js`), because extensions can read addresses. Treat the values as untrusted: `pages::command` and each page's `script` accept only what they can check.
+- The tab list (`tabs.html`) is one of them too, but shows in the sidebar. `src/shell/tab_list.rs` sends its rows, and runs commands only for the sidebar's own browser, never for a tab with the same address.
 - Websites must stay unable to open these pages or run their commands. `RunCommand` in `src/pages.rs` runs a command only for a tab that shows that page, and `on_before_browse` in `src/handlers.rs` refuses redirects to them. After changing either, try it from a website: direct requests, redirects, forms, and a popup that it redirects twice.
 - `src/internal.rs` calls private functions of Chromium. Some end the whole browser on a value they don't know, and a new Chromium version can rename them, so test every page after raising the `cef` version.

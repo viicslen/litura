@@ -15,7 +15,7 @@ use crate::{
     permissions::Request,
     private,
     questions::{self, Question},
-    saving,
+    saving, screen,
     session::{self, Group, Saved, Session, Tiling},
     settings::{self, Choice},
     suggestions::{self, Suggestion},
@@ -67,7 +67,6 @@ const CARD_RADIUS: i32 = 14;
 const HOVER_DELAY_MS: i64 = 150;
 /// Long enough to go on with the tabs after their menu closed.
 const HOLD_MS: i64 = 1500;
-const FRAME_MS: i64 = 8;
 const IDLE_CHECK_MS: i64 = 5 * 60 * 1000;
 const SUGGESTIONS: usize = 8;
 /// Rows in the list while it shows the history. The last one leads to the rest.
@@ -98,6 +97,8 @@ const UNREAD: Duration = Duration::from_millis(500);
 const TYPING_MS: i64 = 120;
 /// How long a page gets to draw the space it gained. Until then CEF shows that space in white.
 const REPAINT_MS: i64 = 100;
+/// A page that loads changes several things at once. Waiting this long shows them together.
+const GATHER_MS: i64 = 16;
 /// A movement covers about two thirds of the way in this time, and 95% in three times as long.
 const EASE_SECONDS: f32 = 0.055;
 
@@ -213,6 +214,7 @@ enum Action {
     Uncover,
     Frame,
     Render,
+    RenderGathered,
     SidebarSpace,
     TabsEdge,
     TilePlace(usize),
@@ -458,7 +460,11 @@ impl Pill {
 
 /// Four small overlays that make a web page look rounded, since CEF can't clip one.
 #[derive(Clone)]
-struct Corners(Vec<(LabelButton, OverlayController)>);
+struct Corners {
+    views: Vec<(LabelButton, OverlayController)>,
+    /// The colors.
+    drawn: Rc<Cell<Option<(u32, u32)>>>,
+}
 
 impl Corners {
     const SIDES: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
@@ -469,11 +475,14 @@ impl Corners {
             let overlay = overlay(window, View::from(&view), false);
             (view, overlay)
         };
-        Self(Self::SIDES.iter().map(overlay).collect())
+        Self { views: Self::SIDES.iter().map(overlay).collect(), drawn: Rc::default() }
     }
 
     fn draw(&self, color: u32, outline: u32) {
-        for ((view, _), (right, bottom)) in self.0.iter().zip(Self::SIDES) {
+        if self.drawn.replace(Some((color, outline))) == Some((color, outline)) {
+            return;
+        }
+        for ((view, _), (right, bottom)) in self.views.iter().zip(Self::SIDES) {
             view.set_image(ButtonState::NORMAL, paint::corner(RADIUS, right, bottom, color, outline).as_mut());
         }
     }
@@ -481,7 +490,7 @@ impl Corners {
     /// Follows the page. Corners past `limit` go off-screen, because the page is cut off there.
     fn place(&self, page: &Panel, window: &Rect, visible: bool, limit: i32) {
         let Rect { x: left, y: top, width, height } = page.bounds_in_screen();
-        for ((_, overlay), (right, bottom)) in self.0.iter().zip(Self::SIDES) {
+        for ((_, overlay), (right, bottom)) in self.views.iter().zip(Self::SIDES) {
             let x = left - window.x + if right { width - RADIUS } else { 0 };
             let y = top - window.y + if bottom { height - RADIUS } else { 0 };
             let x = if visible && x + RADIUS <= limit { x } else { -RADIUS };
@@ -620,6 +629,8 @@ struct Card {
     view: Panel,
     shape: Rc<Shape>,
     overlay: OverlayController,
+    /// Whether it's closed and out of the way.
+    closed: Rc<Cell<bool>>,
 }
 
 impl Card {
@@ -629,10 +640,18 @@ impl Card {
         view.add_child_view(Some(&mut View::from(&shape.view)));
         view.add_child_view(Some(&mut View::from(content)));
         let overlay = overlay(window, View::from(&view), takes_focus);
-        Self { view, shape, overlay }
+        Self { view, shape, overlay, closed: Rc::default() }
     }
 
+    /// Leaves it alone while it stays closed, because its layout would take most of each frame.
     fn place(&self, theme: Theme, bounds: Rect, open: Motion) {
+        let closed = open.value == 0.0 && open.target == 0.0;
+        if !(self.closed.replace(closed) && closed) {
+            self.lay_out(theme, bounds, open);
+        }
+    }
+
+    fn lay_out(&self, theme: Theme, bounds: Rect, open: Motion) {
         let Rect { x, y, width, height } = bounds;
         let shown = between(1, height, open.value);
         let x = if open.value > 0.0 || open.target > 0.0 { x } else { -width };
@@ -849,6 +868,12 @@ struct Shell {
     dragged: Option<(Item, Instant)>,
     /// When the last frame was drawn, or nothing while everything stands still.
     last_frame: Option<Instant>,
+    /// When the next frame should come, or the last one if everything stands still.
+    frame_due: Option<Instant>,
+    /// Whether the frames also place everything, and don't only light up buttons.
+    placing: bool,
+    /// Whether `Action::RenderGathered` is on its way.
+    render_due: bool,
     last_id: u32,
     window_closing: bool,
     /// What the tab list last got.
@@ -1666,7 +1691,7 @@ pub fn page_sound(browser: &Browser, frame: String, on: bool) {
             }
         }
     });
-    later(Action::Render, 0);
+    render_soon();
 }
 
 fn toggle_mute(id: u32) {
@@ -1888,7 +1913,7 @@ pub fn page_url(browser: &Browser, url: String) {
     if is_unlisted_chrome(browser) {
         return;
     }
-    render();
+    render_soon();
     let editing = SHELL.with_borrow(|shell| shell.ui.as_ref().is_some_and(|ui| ui.address.has_focus() != 0));
     if !editing {
         show_address();
@@ -1909,7 +1934,7 @@ pub fn page_title(browser: &Browser, title: String) {
         shell.page_mut(browser).map(|page| page.title = title.clone()).is_some() || shell.is_parked(browser)
     });
     if known {
-        render();
+        render_soon();
     } else if let Some(window) = browser_view_get_for_browser(Some(&mut browser.clone())).and_then(|view| view.window())
     {
         window.set_title(Some(&CefString::from(title.as_str())));
@@ -1931,7 +1956,7 @@ pub fn page_icon(browser: &Browser, png: Vec<u8>) {
             shell.save_icon(&site, &icon.png);
         }
     });
-    render();
+    render_soon();
 }
 
 pub fn page_capturing(browser: &Browser, capturing: bool) {
@@ -1948,7 +1973,7 @@ pub fn page_unloaded(browser: &Browser) {
             page.unloaded = true;
         }
     });
-    later(Action::Render, 0);
+    render_soon();
 }
 
 fn unload_idle() {
@@ -1972,7 +1997,7 @@ fn unload_idle() {
 }
 
 pub fn navigation_changed() {
-    render();
+    render_soon();
 }
 
 fn toggle_app(id: u32) {
@@ -2317,7 +2342,7 @@ fn ask_badges<'a>(shell: &Shell, extensions: impl IntoIterator<Item = &'a Extens
     for id in extensions.into_iter().take(EXTENSIONS).map(|extension| extension.id.clone()) {
         extensions::ask_badge(&id.clone(), &target, move |badge| {
             if update(|shell| shell.badges.insert(id, badge.clone())).unwrap_or_default() != badge {
-                render();
+                render_soon();
             }
         });
     }
@@ -2737,7 +2762,7 @@ pub fn download_updated(
 }
 
 fn downloads_changed() {
-    later(Action::Render, 0);
+    render_soon();
     if let Some((shell, _)) = snapshot() {
         send(&shell, pages::Page::Downloads, "window.changed?.()");
     }
@@ -3087,6 +3112,10 @@ fn run(action: Action) {
         }
         Action::Frame => frame(),
         Action::Render => render(),
+        Action::RenderGathered => {
+            update(|shell| shell.render_due = false);
+            render();
+        }
         Action::SidebarSpace | Action::TabsEdge | Action::TilePlace(_) | Action::TileEdge(_) | Action::Nothing => {}
     }
 }
@@ -3101,9 +3130,36 @@ fn uncover(ui: &Ui) {
 
 /// Starts drawing frames, which go on until nothing moves anymore.
 fn animate() {
-    let idle = update(|shell| shell.last_frame.replace(Instant::now()).is_none());
+    update(|shell| shell.placing = true);
+    animate_buttons();
+}
+
+/// Like `animate`, for when nothing changes its place.
+fn animate_buttons() {
+    let idle = update(|shell| {
+        let idle = shell.last_frame.is_none();
+        shell.last_frame.get_or_insert_with(Instant::now);
+        idle
+    });
     if idle {
-        later(Action::Frame, FRAME_MS);
+        await_frame();
+    }
+}
+
+fn await_frame() {
+    let display = SHELL.with_borrow(|shell| shell.ui.as_ref().and_then(|ui| ui.window.display()));
+    let (now, frame_time) = (Instant::now(), screen::frame_time(display));
+    let due = update(|shell| {
+        let due = screen::next_frame(shell.frame_due.unwrap_or(now), now, frame_time);
+        *shell.frame_due.insert(due)
+    });
+    later(Action::Frame, (due - now).as_micros().div_ceil(1000) as i64);
+}
+
+/// Renders once for all changes that arrive together.
+fn render_soon() {
+    if !update(|shell| std::mem::replace(&mut shell.render_due, true)) {
+        later(Action::RenderGathered, GATHER_MS);
     }
 }
 
@@ -3134,12 +3190,25 @@ fn frame() {
     for pill in shell.pills() {
         moving |= pill.step(share);
     }
-    if moving {
-        later(Action::Frame, FRAME_MS);
+    let placing = update(|shell| {
+        if !moving {
+            shell.last_frame = None;
+        }
+        let placing = shell.placing;
+        shell.placing &= moving;
+        placing
+    });
+    if closed {
+        render();
+    } else if placing {
+        place(&shell, &ui);
     } else {
-        update(|shell| shell.last_frame = None);
+        draw_pills(&shell, theme(&ui.sidebar));
     }
-    if closed { render() } else { place(&shell, &ui) }
+    // Only now, so that a slow frame doesn't have the next one wait already.
+    if moving {
+        await_frame();
+    }
 }
 
 fn theme(panel: &Panel) -> Theme {
@@ -3176,6 +3245,19 @@ fn clear_backgrounds(panel: &Panel) {
             clear_backgrounds(&panel);
         }
     }
+}
+
+/// The picture of an extension, which takes long to decode.
+fn extension_image(png: &[u8]) -> Option<Image> {
+    thread_local! {
+        static IMAGES: RefCell<HashMap<Vec<u8>, Image>> = RefCell::default();
+    }
+    if let Some(known) = IMAGES.with_borrow(|known| known.get(png).cloned()) {
+        return Some(known);
+    }
+    let image = Icon::new(png)?.image;
+    IMAGES.with_borrow_mut(|known| known.insert(png.into(), image.clone()));
+    Some(image)
 }
 
 /// Brings every widget in line with the current state.
@@ -3293,7 +3375,9 @@ fn render() {
     // With several tabs selected, the menu beside it groups them.
     let can_group = !settings::current().group_by_site && shell.selected.is_empty();
     ui.new_group_pill.view.set_visible(can_group as _);
-    ui.group_editor.render(&shell, theme);
+    if shell.editing.is_some() {
+        ui.group_editor.render(&shell, theme);
+    }
 
     if let Some(tab) = shell.active_tab() {
         ui.window.set_title(Some(&CefString::from(tab.page.name())));
@@ -3422,8 +3506,7 @@ fn render() {
     let popup_button = shell.popup_button();
     let popup_open = shell.popup_open.target > 0.0;
     ui.extensions_pill.choose(shell.show_extensions || popup_open && popup_button.is_none());
-    let extension_icon =
-        |png: &[u8]| Icon::new(png).map(|icon| icon.image).or_else(|| paint::glyph(paint::PUZZLE, theme.foreground));
+    let extension_icon = |png: &[u8]| extension_image(png).or_else(|| paint::glyph(paint::PUZZLE, theme.foreground));
     let badge = |id: &str| shell.badges.get(id).map(String::as_str).unwrap_or_default();
     let with_badge = |name: &str, badge: &str| {
         CefString::from(if badge.is_empty() { name.into() } else { format!("{name}, {badge}") }.as_str())
@@ -3625,7 +3708,8 @@ fn place(shell: &Shell, ui: &Ui) {
     let right = button.x - window.x + button.width;
     let width = (shell.popup_size.width + 2 * GAP).min(right - GAP);
     let height = (shell.popup_size.height + 2 * GAP).min(window.height - y - GAP);
-    ui.popup_card.place(theme, Rect { x: right - width, y, width, height }, shell.popup_open);
+    // Its page needs a size to load, even before the card opens.
+    ui.popup_card.lay_out(theme, Rect { x: right - width, y, width, height }, shell.popup_open);
 
     let shown = shell.shown_tabs();
     let page_of = |browser: Option<i32>| {
@@ -3645,6 +3729,10 @@ fn place(shell: &Shell, ui: &Ui) {
     let request = Rect { x: request_x, y: request_y, width: CARD_WIDTH, height: REQUEST_HEIGHT };
     ui.request_card.place(theme, request, shell.request_open);
 
+    draw_pills(shell, theme);
+}
+
+fn draw_pills(shell: &Shell, theme: Theme) {
     for pill in shell.pills() {
         pill.draw(theme);
     }
@@ -4340,7 +4428,7 @@ wrap_button_delegate! {
         }
 
         fn on_button_state_changed(&self, button: Option<&mut Button>) {
-            animate();
+            animate_buttons();
             let state = button.map_or(ButtonState::NORMAL, |button| button.state());
             match self.action {
                 Action::OpenPinnedExtension(index) => touched(Item::Pin(index), state),

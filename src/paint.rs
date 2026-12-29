@@ -3,7 +3,7 @@
 //! Colors are ARGB with straight alpha, like CEF's own. Positions and sizes are logical pixels.
 
 use cef::*;
-use std::ops::Range;
+use std::{cell::RefCell, collections::HashMap, ops::Range};
 
 /// Bitmaps have twice the logical resolution, which stays sharp on scaled screens.
 const SCALE: i32 = 2;
@@ -223,8 +223,13 @@ pub struct Rounded {
 
 impl Rounded {
     pub fn image(&self) -> Option<Image> {
-        let end = self.pad.1 + self.radii.0.max(self.radii.1) + 1;
-        image(self.width, self.height, end..self.height - end, |x, y| self.color_at(x, y))
+        image(self.width, self.height, self.alike(), |x, y| self.color_at(x, y))
+    }
+
+    /// The columns and rows between the corners.
+    fn alike(&self) -> [Range<i32>; 2] {
+        let corner = self.radii.0.max(self.radii.1) + 1;
+        [(self.pad.0, self.width), (self.pad.1, self.height)].map(|(pad, size)| pad + corner..size - pad - corner)
     }
 
     fn color_at(&self, x: f32, y: f32) -> u32 {
@@ -242,7 +247,7 @@ impl Rounded {
 /// Covers what lies outside a rounded corner, and outlines it. `right` and `bottom` say which corner it is.
 pub fn corner(radius: i32, right: bool, bottom: bool, color: u32, outline: u32) -> Option<Image> {
     let size = radius as f32;
-    image(radius, radius, 0..0, |x, y| {
+    image(radius, radius, [0..0, 0..0], |x, y| {
         let dx = if right { x } else { size - x };
         let dy = if bottom { y } else { size - y };
         let inside = size - dx.hypot(dy);
@@ -250,12 +255,25 @@ pub fn corner(radius: i32, right: bool, bottom: bool, color: u32, outline: u32) 
     })
 }
 
+type GlyphKey = (*const [&'static [(f32, f32)]], u32);
+
+thread_local! {
+    /// Every icon that was drawn, by its lines and color. There are few colors, so this stays small.
+    static GLYPHS: RefCell<HashMap<GlyphKey, Image>> = RefCell::default();
+}
+
 pub fn glyph(lines: Glyph, color: u32) -> Option<Image> {
-    image(16, 16, 0..0, |x, y| {
+    let key: GlyphKey = (lines, color);
+    if let Some(known) = GLYPHS.with_borrow(|known| known.get(&key).cloned()) {
+        return Some(known);
+    }
+    let new = image(16, 16, [0..0, 0..0], |x, y| {
         let segments = lines.iter().flat_map(|line| line.windows(2));
         let nearest = segments.map(|ends| distance_to_segment((x, y), ends[0], ends[1])).fold(f32::MAX, f32::min);
         fade(color, coverage(nearest - STROKE_WIDTH / 2.0))
-    })
+    })?;
+    GLYPHS.with_borrow_mut(|known| known.insert(key, new.clone()));
+    Some(new)
 }
 
 fn distance_to_segment(point: (f32, f32), from: (f32, f32), to: (f32, f32)) -> f32 {
@@ -293,30 +311,42 @@ pub fn mix(from: u32, to: u32, amount: f32) -> u32 {
     })
 }
 
-/// All rows in `alike` look the same, so they get drawn only once.
-fn image(width: i32, height: i32, alike: Range<i32>, color_at: impl Fn(f32, f32) -> u32) -> Option<Image> {
+fn image(width: i32, height: i32, alike: [Range<i32>; 2], color_at: impl Fn(f32, f32) -> u32) -> Option<Image> {
     if width <= 0 || height <= 0 {
         return None;
     }
+    let pixels = pixels(width, height, alike, color_at);
+    let image = image_create()?;
+    let (width, height) = (width * SCALE, height * SCALE);
+    let added =
+        image.add_bitmap(SCALE as f32, width, height, ColorType::RGBA_8888, AlphaType::PREMULTIPLIED, Some(&pixels));
+    (added != 0).then_some(image)
+}
+
+/// All columns in the first range of `alike` look the same, and all rows in the second. So they get drawn only once.
+fn pixels(width: i32, height: i32, alike: [Range<i32>; 2], color_at: impl Fn(f32, f32) -> u32) -> Vec<u8> {
+    let [columns, rows] = alike;
+    let repeats = |alike: &Range<i32>, pixel: i32| alike.contains(&(pixel / SCALE)) && pixel / SCALE > alike.start;
     let (width, height) = (width * SCALE, height * SCALE);
     let mut pixels = Vec::with_capacity((width * height * 4) as usize);
     let row_length = (width * 4) as usize;
     for y in 0..height {
-        if alike.contains(&(y / SCALE)) && y / SCALE > alike.start {
+        if repeats(&rows, y) {
             pixels.extend_from_within(pixels.len() - row_length..);
             continue;
         }
         for x in 0..width {
+            if repeats(&columns, x) {
+                pixels.extend_from_within(pixels.len() - 4..);
+                continue;
+            }
             let logical = |pixel: i32| (pixel as f32 + 0.5) / SCALE as f32;
             let color = color_at(logical(x), logical(y));
             let premultiplied = |shift: u32| ((color >> shift & 0xFF) * (color >> 24) / 255) as u8;
             pixels.extend([premultiplied(16), premultiplied(8), premultiplied(0), (color >> 24) as u8]);
         }
     }
-    let image = image_create()?;
-    let added =
-        image.add_bitmap(SCALE as f32, width, height, ColorType::RGBA_8888, AlphaType::PREMULTIPLIED, Some(&pixels));
-    (added != 0).then_some(image)
+    pixels
 }
 
 #[cfg(test)]
@@ -339,6 +369,16 @@ mod tests {
         assert_eq!(shape.color_at(34.5, 1.5), 0xFF11_2233);
         assert_eq!(shape.color_at(5.5, 1.5) >> 24, 0);
         assert_eq!(shape.color_at(2.0, 20.0) >> 24, 0);
+    }
+
+    #[test]
+    fn repeating_pixels_changes_nothing() {
+        let shape =
+            Rounded { width: 50, height: 40, pad: (6, 2), radii: (10, 2), fill: 0x8011_2233, outline: 0xFF44_5566 };
+        for shape in [shape, Rounded { width: 20, height: 12, ..shape }] {
+            let drawn = |alike| pixels(shape.width, shape.height, alike, |x, y| shape.color_at(x, y));
+            assert!(drawn(shape.alike()) == drawn([0..0, 0..0]));
+        }
     }
 
     #[test]

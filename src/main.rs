@@ -14,6 +14,7 @@ mod permissions;
 mod private;
 mod questions;
 mod saving;
+mod screen;
 mod session;
 mod settings;
 mod shell;

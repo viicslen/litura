@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="packaging/litura.svg" alt="" width="96">
+
 # Litura
 
 **A light personal browser for Linux.**<br>

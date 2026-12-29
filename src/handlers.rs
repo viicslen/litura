@@ -3,7 +3,7 @@
 use crate::{
     address,
     downloads::PageDownloads,
-    internal,
+    icon, internal,
     menu::PageMenu,
     pages,
     permissions::PagePermissions,
@@ -78,7 +78,8 @@ wrap_browser_view_delegate! {
         ) -> i32 {
             let Some(popup) = popup else { return 0 };
             if is_devtools != 0 || POPUP_WINDOW.get() {
-                return 0;
+                window_create_top_level(Some(&mut PopupWindow::new(popup.clone())));
+                return 1;
             }
             // Adopting the view, instead of opening its URL again, keeps window.opener working.
             shell::add_tab(popup.clone(), String::new(), true);
@@ -87,6 +88,44 @@ wrap_browser_view_delegate! {
 
         fn browser_runtime_style(&self) -> RuntimeStyle {
             self.style
+        }
+    }
+}
+
+// For developer tools and the popups of websites. The windows that CEF makes for them have no name or icon.
+wrap_window_delegate! {
+    struct PopupWindow {
+        view: BrowserView,
+    }
+
+    impl ViewDelegate {}
+
+    impl PanelDelegate {}
+
+    impl WindowDelegate {
+        fn on_window_created(&self, window: Option<&mut Window>) {
+            let Some(window) = window else { return };
+            icon::set(window);
+            window.add_child_view(Some(&mut View::from(&self.view)));
+            window.show();
+            self.view.request_focus();
+        }
+
+        fn can_close(&self, _window: Option<&mut Window>) -> i32 {
+            // CEF closes the window again once the page is ready.
+            self.view.browser().and_then(|browser| browser.host()).is_none_or(|host| host.try_close_browser() != 0) as _
+        }
+
+        fn window_runtime_style(&self) -> RuntimeStyle {
+            self.view.runtime_style()
+        }
+
+        fn linux_window_properties(
+            &self,
+            _window: Option<&mut Window>,
+            properties: Option<&mut LinuxWindowProperties>,
+        ) -> i32 {
+            icon::name_window(properties)
         }
     }
 }

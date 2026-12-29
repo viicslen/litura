@@ -6,7 +6,7 @@
 use crate::{
     address,
     apps::{self, App},
-    downloads::{Download, State},
+    downloads::{self, Download, State},
     handlers, history, internal,
     pages::{self, Command, ListedApp},
     paint::{self, Glyph, Rounded, fade, mix},
@@ -138,12 +138,13 @@ const SHIFT: u8 = 1;
 const CTRL: u8 = 2;
 const ALT: u8 = 4;
 
-const SHORTCUTS: [(i32, u8, Action); 11] = [
+const SHORTCUTS: [(i32, u8, Action); 12] = [
     (b'T' as i32, CTRL, Action::NewTab),
     (b'W' as i32, CTRL, Action::CloseActiveTab),
     (b'L' as i32, CTRL, Action::EditAddress),
     (b'R' as i32, CTRL, Action::Reload),
     (b'H' as i32, CTRL, Action::ToggleHistory),
+    (b'J' as i32, CTRL, Action::OpenPage(pages::Page::Downloads)),
     (VK_COMMA, CTRL, Action::OpenPage(pages::Page::Settings)),
     (VK_F5, 0, Action::Reload),
     (VK_TAB, CTRL, Action::NextTab),
@@ -524,6 +525,7 @@ struct Ui {
     suggestion_card: Card,
     downloads_pill: Rc<Pill>,
     download_rows: Vec<DownloadRow>,
+    all_downloads: LabelButton,
     download_card: Card,
     /// The one page that can show what `address::needs_chrome`. It stays when its tab closes.
     chrome: BrowserView,
@@ -1444,6 +1446,10 @@ fn toggle_history() {
 }
 
 fn open_own_page(page: pages::Page) {
+    if page == pages::Page::Downloads {
+        update(|shell| shell.show_downloads = false);
+        later(Action::Render, 0);
+    }
     let Some((shell, _)) = snapshot() else { return };
     if let Some(tab) = shell.tabs.iter().find(|tab| tab.page.is_own(page)) {
         select_tab(tab.id);
@@ -1510,6 +1516,9 @@ pub fn run_command(browser: &Browser, command: Command) {
     let action = match command {
         Command::Ask(page, name, values) => {
             let Some(script) = page.script(&name, &values) else { return };
+            if page == pages::Page::Downloads {
+                forget_downloads(&name, &values);
+            }
             let browser = browser.clone();
             internal::ask(script.page, script.code, move |answer| {
                 // JSON is valid JavaScript.
@@ -1530,6 +1539,20 @@ pub fn run_command(browser: &Browser, command: Command) {
             (!chosen).then_some(*action)
         }),
         Command::OpenLink(index) => pages::LINKS.get(index).map(|link| Action::OpenChromePage(link.2)),
+        Command::OpenDownload { id, in_folder } => {
+            let script = pages::download_path_script(id);
+            let browser = browser.clone();
+            internal::ask(script.page, script.code, move |answer| {
+                let path = PathBuf::from(answer.unwrap_or_default());
+                let folder = path.parent().filter(|_| in_folder);
+                if path.is_absolute() && path.exists() {
+                    downloads::open(folder.unwrap_or(&path));
+                } else if let Some((pages::Page::Downloads, frame)) = pages::shown(&browser) {
+                    frame.execute_java_script(Some(&"window.missing?.()".into()), None, 0);
+                }
+            });
+            None
+        }
         Command::RemoveApp(id) => Some(Action::RemoveApp(id)),
         Command::SearchHistory(typed) => {
             update(|shell| {
@@ -1628,14 +1651,15 @@ pub fn download_started(browser: &Browser, download: Download) {
             Some(known) => *known = download,
             None => shell.downloads.push(download),
         }
-        shell.show_downloads = true;
+        // The page shows it already.
+        shell.show_downloads = !shell.active_tab().is_some_and(|tab| tab.page.is_own(pages::Page::Downloads));
         shell.tabs.iter().find(|tab| tab.page.url.is_empty() && tab.page.shows(browser)).map(|tab| tab.id)
     });
     // A link that opens a new tab leaves it empty if it turns out to be a download.
     if let Some(id) = empty_tab {
         later(Action::CloseTab(id), 0);
     }
-    later(Action::Render, 0);
+    downloads_changed();
 }
 
 /// A download without a state was canceled.
@@ -1668,7 +1692,14 @@ pub fn download_updated(
     if state != Some(State::Running) {
         later(Action::DropParked, 0);
     }
+    downloads_changed();
+}
+
+fn downloads_changed() {
     later(Action::Render, 0);
+    if let Some((shell, _)) = snapshot() {
+        send(&shell, pages::Page::Downloads, "window.changed?.()");
+    }
 }
 
 fn close_downloads() {
@@ -1677,7 +1708,9 @@ fn close_downloads() {
     if !shell.show_downloads || shell.downloads.iter().any(|download| download.state != State::Done) {
         return;
     }
-    if ui.download_rows.iter().any(|row| [&row.name, &row.status, &row.remove].into_iter().any(is_hovered)) {
+    if ui.download_rows.iter().any(|row| [&row.name, &row.status, &row.remove].into_iter().any(is_hovered))
+        || is_hovered(&ui.all_downloads)
+    {
         later(Action::CloseDownloads, DOWNLOADS_MS);
         return;
     }
@@ -1688,7 +1721,7 @@ fn close_downloads() {
 fn open_download(index: usize) {
     let download = SHELL.with_borrow(|shell| shell.listed_downloads().into_iter().nth(index));
     if let Some(download) = download.filter(|download| download.state == State::Done) {
-        download.open();
+        downloads::open(&download.path);
     }
 }
 
@@ -1703,6 +1736,17 @@ fn remove_download(index: usize) {
     update(|shell| shell.downloads.retain(|other| other.id != download.id));
     drop_parked();
     render();
+}
+
+/// What the page removes from Chromium's list also leaves the small one.
+fn forget_downloads(command: &str, values: &[String]) {
+    let is_kept = |download: &Download| match command {
+        "remove" => !values.contains(&download.id.to_string()),
+        "clear" => download.state == State::Running,
+        _ => true,
+    };
+    update(|shell| shell.downloads.retain(is_kept));
+    later(Action::Render, 0);
 }
 
 fn is_hovered(button: &LabelButton) -> bool {
@@ -2276,7 +2320,7 @@ fn place(shell: &Shell, ui: &Ui) {
 
     let button = ui.downloads_pill.view.bounds_in_screen();
     let x = button.x - window.x + button.width - CARD_WIDTH;
-    let height = shell.downloads.len().min(DOWNLOADS) as i32 * DOWNLOAD_HEIGHT + GAP;
+    let height = shell.downloads.len().min(DOWNLOADS) as i32 * DOWNLOAD_HEIGHT + ROW_HEIGHT + GAP;
     ui.download_card.place(theme, Rect { x, y, width: CARD_WIDTH, height }, shell.downloads_open);
 
     let in_app = shell.shown_request.as_ref().is_some_and(|(request, _)| {
@@ -2618,7 +2662,15 @@ fn build(window: &Window) -> Ui {
     let suggestion_card = Card::new(window, &stacked_rows, false);
 
     let download_rows: Vec<DownloadRow> = (0..DOWNLOADS).map(download_row).collect();
-    let rows: Vec<(View, i32)> = download_rows.iter().map(|row| (View::from(&row.pill.view), 0)).collect();
+    let mut rows: Vec<(View, i32)> = download_rows.iter().map(|row| (View::from(&row.pill.view), 0)).collect();
+    let open_downloads = Action::OpenPage(pages::Page::Downloads);
+    let all_downloads = card_label(open_downloads, Insets { left: GAP + 8, ..Default::default() });
+    all_downloads.set_focusable(1);
+    all_downloads.set_minimum_size(Some(&Size { width: 1, height: ROW_HEIGHT }));
+    set_label(&all_downloads, "Show All Downloads");
+    let all_downloads_pill =
+        Rc::new(Pill::new(panel(None), View::from(&all_downloads), &[&all_downloads], (GAP / 2, 1), RADIUS));
+    rows.push((View::from(&all_downloads_pill.view), 0));
     let stacked_rows = panel(None);
     stack(&stacked_rows, false, Insets { top: GAP / 2, bottom: GAP / 2, ..none() }, 0, &rows);
     let download_card = Card::new(window, &stacked_rows, false);
@@ -2638,6 +2690,7 @@ fn build(window: &Window) -> Ui {
         toggle_rail_pill.clone(),
         settings_pill.clone(),
         downloads_pill.clone(),
+        all_downloads_pill,
         dismiss_pill,
         block_pill,
         allow_pill,
@@ -2686,6 +2739,7 @@ fn build(window: &Window) -> Ui {
         suggestion_card,
         downloads_pill,
         download_rows,
+        all_downloads,
         download_card,
         settings_pill,
         request_site,

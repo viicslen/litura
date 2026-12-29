@@ -12,6 +12,7 @@ use cef::{wrapper::stream_resource_handler::StreamResourceHandler, *};
 use std::collections::BTreeMap;
 
 mod clear_data;
+mod downloads;
 mod extensions;
 mod passwords;
 mod permissions;
@@ -22,6 +23,7 @@ const SCHEME: &str = "litura";
 pub enum Page {
     Settings,
     History,
+    Downloads,
     Extensions,
     ClearData,
     Passwords,
@@ -39,6 +41,7 @@ impl Page {
         match self {
             Self::Settings => "litura://settings/",
             Self::History => "litura://history/",
+            Self::Downloads => "litura://downloads/",
             Self::Extensions => "litura://extensions/",
             Self::ClearData => "litura://clear-data/",
             Self::Passwords => "litura://passwords/",
@@ -47,15 +50,24 @@ impl Page {
     }
 
     pub fn at(url: &str) -> Option<Self> {
-        [Self::Settings, Self::History, Self::Extensions, Self::ClearData, Self::Passwords, Self::Permissions]
-            .into_iter()
-            .find(|page| url.starts_with(page.url()))
+        [
+            Self::Settings,
+            Self::History,
+            Self::Downloads,
+            Self::Extensions,
+            Self::ClearData,
+            Self::Passwords,
+            Self::Permissions,
+        ]
+        .into_iter()
+        .find(|page| url.starts_with(page.url()))
     }
 
     pub fn glyph(self) -> Glyph {
         match self {
             Self::Settings => paint::GEAR,
             Self::History => paint::HISTORY,
+            Self::Downloads => paint::DOWNLOAD,
             Self::Extensions => paint::PUZZLE,
             Self::ClearData => paint::TRASH,
             Self::Passwords => paint::KEY,
@@ -67,6 +79,7 @@ impl Page {
     pub fn script(self, command: &str, values: &[String]) -> Option<Script> {
         match self {
             Self::Settings | Self::History => None,
+            Self::Downloads => downloads::script(command, values),
             Self::Extensions => extensions::script(command, values),
             Self::ClearData => clear_data::script(command, values),
             Self::Passwords => passwords::script(command, values),
@@ -78,6 +91,7 @@ impl Page {
         match self {
             Self::Settings => include_str!("pages/settings.html"),
             Self::History => include_str!("pages/history.html"),
+            Self::Downloads => include_str!("pages/downloads.html"),
             Self::Extensions => include_str!("pages/extensions.html"),
             Self::ClearData => include_str!("pages/clear-data.html"),
             Self::Passwords => include_str!("pages/passwords.html"),
@@ -87,12 +101,13 @@ impl Page {
 }
 
 /// Other pages, reachable from the settings and from each other.
-pub const LINKS: [(&str, &str, &str); 5] = [
+pub const LINKS: [(&str, &str, &str); 6] = [
     ("Extensions", "Add, remove or turn off extensions.", "litura://extensions/"),
     ("Clear Browsing Data", "Delete history, cookies and cached files.", "litura://clear-data/"),
     ("Passwords", "View and manage saved passwords.", "litura://passwords/"),
     ("Site Permissions", "What sites may use, such as your camera and notifications.", "litura://permissions/"),
-    ("All Chromium Settings", "Everything else, such as languages and downloads.", "chrome://settings"),
+    ("Downloads", "Files you downloaded, and where they are.", "litura://downloads/"),
+    ("All Chromium Settings", "Everything else, such as languages and the download folder.", "chrome://settings"),
 ];
 
 pub struct Row<A> {
@@ -120,6 +135,10 @@ pub enum Command {
     },
     OpenLink(usize),
     RemoveApp(u32),
+    OpenDownload {
+        id: u32,
+        in_folder: bool,
+    },
     SearchHistory(String),
     MoreHistory,
     DeleteVisits {
@@ -131,6 +150,9 @@ pub enum Command {
 fn command(page: Page, text: &str) -> Option<Command> {
     let mut parts = text.split('/');
     let name = parts.next()?;
+    if page == Page::Downloads && matches!(name, "file" | "folder") {
+        return Some(Command::OpenDownload { id: parts.next()?.parse().ok()?, in_folder: name == "folder" });
+    }
     if !matches!(page, Page::Settings | Page::History) && name != "open" {
         return Some(Command::Ask(page, name.into(), parts.map(address::percent_decode).collect()));
     }
@@ -153,6 +175,8 @@ pub fn shown(browser: &Browser) -> Option<(Page, Frame)> {
     let frame = browser.main_frame()?;
     Some((Page::at(&CefString::from(&frame.url()).to_string())?, frame))
 }
+
+pub use downloads::path_script as download_path_script;
 
 /// Deletes all visits to the address on the day of this one.
 pub fn delete_script(url: &str, seen: i64) -> String {
@@ -287,6 +311,8 @@ mod tests {
         ] {
             assert_eq!(command(Page::History, path), expected, "{path}");
         }
+        assert_eq!(command(Page::Downloads, "folder/7"), Some(Command::OpenDownload { id: 7, in_folder: true }));
+        assert_eq!(command(Page::Downloads, "file/..%2Fa"), None);
         assert_eq!(
             command(Page::Passwords, "add/a%2Fb/%22"),
             Some(Command::Ask(Page::Passwords, "add".into(), vec!["a/b".into(), "\"".into()]))

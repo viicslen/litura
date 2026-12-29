@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; img-src data:">
+<title>Downloads</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+  main { padding-top: 0; }
+  header { position: sticky; top: 0; z-index: 2; display: flex; gap: 12px; padding: 38px 0 24px; background: var(--page); }
+  input {
+    font: inherit; color: inherit; background: var(--field); border: 0; border-radius: 18px;
+    flex: 1; min-width: 0; height: 36px; padding: 0 16px;
+  }
+  .action:disabled { opacity: .5; cursor: default; }
+  section, section:last-child { min-height: 0; padding-bottom: 32px; }
+  #list { padding-bottom: 48px; }
+  .row { gap: 4px; }
+  .row .icon { width: 36px; height: 36px; margin-right: 12px; border-radius: 8px; color: var(--quiet); font-size: 10px; font-weight: 600; line-height: 36px; }
+  .name { display: block; max-width: 100%; padding: 0; border-radius: 4px; text-align: left; }
+  button.name:hover { background: none; text-decoration: underline; }
+  .off .name { color: var(--quiet); text-decoration: line-through; }
+  progress { display: block; appearance: none; width: 100%; height: 4px; margin-top: 8px; border: 0; border-radius: 2px; overflow: hidden; background: var(--field); }
+  progress::-webkit-progress-bar { background: var(--field); }
+  progress::-webkit-progress-value { background: var(--accent); }
+</style>
+<svg style="display: none">
+  <symbol id="pause" viewBox="0 0 16 16"><path d="M5.5 3.5v9M10.5 3.5v9"/></symbol>
+  <symbol id="resume" viewBox="0 0 16 16"><path d="m5 3 7.5 5L5 13z"/></symbol>
+  <symbol id="retry" viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.5L13 6M13 2.5V6H9.5"/></symbol>
+  <symbol id="folder" viewBox="0 0 16 16"><path d="M2 12.5v-9h4l1.5 2H14v7z"/></symbol>
+  <symbol id="close" viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8"/></symbol>
+</svg>
+<nav aria-label="Downloads"><h1>Downloads</h1></nav>
+<main>
+  <header>
+    <input type="search" aria-label="Search Downloads" placeholder="Search Downloads" autocomplete="off" spellcheck="false" autofocus>
+    <button class="action" id="clear" disabled>Clear List</button>
+  </header>
+  <div id="list"><p class="note">Loading downloads…</p></div>
+</main>
+<div id="status" role="status"></div>
+<script src="/page.js"></script>
+<script>
+  const list = document.querySelector('#list'), search = document.querySelector('input'), clear = document.querySelector('#clear');
+  let items = [], drawn, asking;
+
+  const isRunning = item => item.state === 'kInProgress' || item.state === 'kPaused';
+  const size = bytes => {
+    let unit = 'B';
+    for (const next of ['KB', 'MB', 'GB']) {
+      if (bytes < 1000) break;
+      bytes /= 1000;
+      unit = next;
+    }
+    return `${bytes.toFixed(unit !== 'B' && bytes < 10 ? 1 : 0)} ${unit}`;
+  };
+  const status = ({ state, blocked, gone, total, percent, progress, reason }) => {
+    if (blocked) return 'Blocked because it may be dangerous';
+    if (state === 'kPaused') return total ? `Paused at ${size(total * Math.max(percent, 0) / 100)} of ${size(total)}` : 'Paused';
+    if (state === 'kInProgress') {
+      if (!total) return progress.replace(' - ', ', ');
+      const left = progress.match(/, ([^,]+)$/);
+      return `${size(total * Math.max(percent, 0) / 100)} of ${size(total)}${left ? ', ' + left[1] : ''}`;
+    }
+    if (state === 'kCancelled') return 'Canceled';
+    if (state !== 'kComplete') return reason.replace(' - ', ': ') || 'Failed';
+    return gone ? 'Moved or deleted' : size(total);
+  };
+  const note = item => {
+    const site = URL.parse(item.site || item.url)?.host.replace(/^www\./, '');
+    return site ? `${status(item)} · ${site}` : status(item);
+  };
+
+  const offerUndo = text => {
+    const undo = document.createElement('button');
+    undo.textContent = 'Undo';
+    undo.onclick = () => { say(''); send('undo'); };
+    say(text, undo);
+  };
+  const addTools = (row, item) => {
+    const { id, name } = item;
+    const act = (icon, label, command, then) => {
+      tool(row, icon, label, `${label}: ${name}`).onclick = () => { send(command, id); then?.(); };
+    };
+    if (isRunning(item)) {
+      if (item.state === 'kPaused') act('resume', 'Resume', 'resume');
+      else act('pause', 'Pause', 'pause');
+      act('close', 'Cancel', 'cancel');
+    } else if (item.blocked) {
+      act('close', 'Delete File', 'remove');
+    } else {
+      if (item.state === 'kComplete' && !item.gone) act('folder', 'Show in Folder', 'folder');
+      else if (item.again) act('retry', 'Try Again', 'retry');
+      act('close', 'Remove from List', 'remove', () => offerUndo('Removed from the list.'));
+    }
+  };
+  const addRow = (section, item) => {
+    const row = add(section, 'div', 'row');
+    row.dataset.id = item.id;
+    const opens = item.state === 'kComplete' && !item.gone && !item.blocked;
+    row.classList.toggle('off', !opens && !isRunning(item));
+    add(row, 'div', 'icon', item.name.match(/\.(\w{1,4})$/)?.[1].toUpperCase() ?? '').ariaHidden = true;
+    const text = add(row, 'div', 'text');
+    const name = add(text, opens ? 'button' : 'div', 'name url', item.name);
+    name.title = item.url;
+    if (opens) name.onclick = () => send('file', item.id);
+    add(text, 'div', 'note url');
+    if (isRunning(item) && item.total) add(text, 'progress').setAttribute('aria-label', `Progress of ${item.name}`);
+    addTools(row, item);
+  };
+
+  const draw = () => {
+    const words = search.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const found = items.filter(({ name, url, site }) => words.every(word => `${name}\n${url}\n${site}`.toLowerCase().includes(word)));
+    clear.disabled = items.every(isRunning);
+    // Progress alone keeps the rows, so the pointer and the focus stay where they are.
+    const now = JSON.stringify([search.value, items.length, found.map(({ id, state, blocked, gone, again, started }) => [id, state, blocked, gone, again, dayName(new Date(started * 1000))])]);
+    if (now !== drawn) {
+      drawn = now;
+      const rows = () => [...list.querySelectorAll('.row')];
+      const old = document.activeElement.closest('.row');
+      const place = old && { id: old.dataset.id, row: rows().indexOf(old), button: [...old.querySelectorAll('button')].indexOf(document.activeElement) };
+      list.replaceChildren();
+      let section, day;
+      for (const item of found) {
+        const name = dayName(new Date(item.started * 1000));
+        if (name !== day) {
+          day = name;
+          section = add(list, 'section');
+          add(section, 'h2', '', day);
+        }
+        addRow(section, item);
+      }
+      if (!found.length) add(list, 'p', 'note', items.length ? `No downloads match “${search.value.trim()}”.` : 'Files you download will appear here.');
+      if (place) {
+        const row = rows().find(row => row.dataset.id === place.id) ?? rows()[Math.min(place.row, rows().length - 1)];
+        const buttons = [...row?.querySelectorAll('button') ?? []];
+        (buttons[Math.min(place.button, buttons.length - 1)] ?? search).focus();
+      }
+    }
+    for (const item of found) {
+      const row = list.querySelector(`[data-id="${item.id}"]`);
+      row.querySelector('.note').textContent = note(item);
+      const bar = row.querySelector('progress');
+      if (bar) Object.assign(bar, { max: 100, value: Math.max(item.percent, 0) });
+    }
+  };
+  search.oninput = draw;
+  clear.onclick = () => { send('clear'); offerUndo('List cleared. Your files stay on this computer.'); };
+
+  window.show = answer => {
+    items = answer;
+    draw();
+    document.body.className = 'ready';
+  };
+  window.failed = () => {
+    if (!items.length) {
+      list.replaceChildren();
+      add(list, 'p', 'note', 'Your downloads didn’t load.');
+      add(list, 'button', 'action', 'Try Again').onclick = () => send('list');
+      drawn = '';
+    } else {
+      say('That didn’t work. Try again.');
+    }
+    document.body.className = 'ready';
+  };
+  window.missing = () => { say('The file was moved or deleted.'); send('list'); };
+  // Chromium’s list needs a moment to notice the change as well.
+  window.changed = () => {
+    if (!document.hidden) asking ??= setTimeout(() => { asking = undefined; send('list'); }, 300);
+  };
+  document.onvisibilitychange = window.changed;
+  setTimeout(() => { document.body.className = 'ready'; }, 500);
+</script>

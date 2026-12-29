@@ -50,17 +50,18 @@ impl Download {
             let _ = fs::remove_file(&self.path);
         }
     }
+}
 
-    pub fn open(&self) {
-        let mut open = Command::new("xdg-open");
-        // The libraries that this browser needs can break other programs.
-        open.arg(&self.path).env_remove("LD_LIBRARY_PATH");
-        thread::spawn(move || {
-            if let Err(error) = open.status() {
-                eprintln!("Could not open a download: {error}");
-            }
-        });
-    }
+/// Opens a file or a folder in the user's program for it.
+pub fn open(path: &Path) {
+    let mut open = Command::new("xdg-open");
+    // The libraries that this browser needs can break other programs.
+    open.arg(path).env_remove("LD_LIBRARY_PATH");
+    thread::spawn(move || {
+        if let Err(error) = open.status() {
+            eprintln!("Could not open a download: {error}");
+        }
+    });
 }
 
 fn size(bytes: i64) -> String {

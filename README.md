@@ -58,6 +58,7 @@ Chromium's main pages are replaced by lighter ones. They show and change the sam
 | --- | --- |
 | Settings | `litura://settings` |
 | History | `litura://history` |
+| Downloads | `litura://downloads` |
 | Extensions | `litura://extensions` |
 | Clear Browsing Data | `litura://clear-data` |
 | Passwords | `litura://passwords` |
@@ -72,6 +73,7 @@ Chromium's main pages are replaced by lighter ones. They show and change the sam
 | <kbd>Ctrl</kbd> <kbd>Tab</kbd> / <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Tab</kbd> | Next or previous tab |
 | <kbd>Ctrl</kbd> <kbd>L</kbd> | Edit the address |
 | <kbd>Ctrl</kbd> <kbd>H</kbd> | Recent history |
+| <kbd>Ctrl</kbd> <kbd>J</kbd> | Downloads |
 | <kbd>Ctrl</kbd> <kbd>,</kbd> | Settings |
 | <kbd>Ctrl</kbd> <kbd>R</kbd> or <kbd>F5</kbd> | Reload |
 | <kbd>Alt</kbd> <kbd>←</kbd> / <kbd>Alt</kbd> <kbd>→</kbd> | Back or forward |

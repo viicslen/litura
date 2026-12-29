@@ -44,14 +44,6 @@
   };
   add(document.querySelector('nav'), 'button', '', 'Clear Browsing Data').onclick = () => send('open', 1);
 
-  const dayName = date => {
-    const yesterday = new Date();
-    yesterday.setDate(yesterday.getDate() - 1);
-    if (date.toDateString() === new Date().toDateString()) return 'Today';
-    if (date.toDateString() === yesterday.toDateString()) return 'Yesterday';
-    return date.toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
-  };
-
   window.show = (search, visits, icons, more) => {
     // An answer to an older search arrives while the next one is on its way.
     if (document.body.className && search !== field.value) return;

@@ -57,6 +57,16 @@ select {
 [role=switch]:checked { background: var(--accent); box-shadow: none; }
 [role=switch]:checked::before { background: var(--on-accent); transform: translateX(16px); }
 .action { flex: none; padding: 7px 12px; background: var(--field); }
+.tool { flex: none; display: grid; place-items: center; width: 32px; height: 32px; color: var(--quiet); }
+.tool:hover { color: inherit; background: var(--field); }
+.tool svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linejoin: round; stroke-linecap: round; }
+#status {
+  position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); z-index: 3; max-width: calc(100vw - 48px);
+  padding: 10px 16px; border-radius: 10px; background: var(--text); color: var(--page);
+}
+#status:empty { visibility: hidden; }
+#status button { margin: -4px -8px -4px 8px; padding: 4px 8px; font-weight: 600; text-decoration: underline; }
+#status button:hover { background: none; }
 @media (prefers-reduced-motion: reduce) { [role=switch], [role=switch]::before { transition: none; } }
 @media (max-width: 760px) {
   body { grid-template-columns: minmax(0, 680px); gap: 0; }

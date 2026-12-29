@@ -1,13 +1,32 @@
-//! The open tabs, kept in a file so they come back after a restart.
+//! The open tabs and their groups, kept in a file so they come back after a restart.
 
 use crate::{address, pages};
 use std::{fs, io, path::Path};
+
+/// Tabs that the user put together.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    pub id: u32,
+    pub name: String,
+    pub collapsed: bool,
+    /// One of the colors that the user can choose, by its place among them.
+    pub color: usize,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Saved {
     pub url: String,
     pub title: String,
     pub active: bool,
+    pub group: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Session {
+    pub groups: Vec<Group>,
+    /// The websites whose tabs are out of sight while tabs are grouped by website.
+    pub collapsed_sites: Vec<String>,
+    pub tabs: Vec<Saved>,
 }
 
 impl Saved {
@@ -16,24 +35,49 @@ impl Saved {
         let returns = address::is_web(url) || url.starts_with("file://") || pages::Page::at(url).is_some();
         // Neither may contain what separates them in the file.
         let clean = |text: &str| text.replace(char::is_control, " ");
-        returns.then(|| Self { url: clean(url), title: clean(title), active })
+        returns.then(|| Self { url: clean(url), title: clean(title), active, group: None })
     }
 }
 
-/// One tab per line. A star marks the active one.
-pub fn write(tabs: &[Saved]) -> String {
-    let line = |Saved { url, title, active }: &Saved| format!("{}{url}\t{title}\n", if *active { "*" } else { "" });
-    tabs.iter().map(line).collect()
+/// One tab per line, with its group at the end. A star marks the active one. Lines without a tab character are about
+/// groups, and older versions skip them.
+pub fn write(session: &Session) -> String {
+    let group = |Group { id, name, collapsed, color }: &Group| {
+        format!("group {id} {}:{color} {name}\n", if *collapsed { "collapsed" } else { "expanded" })
+    };
+    let site = |site: &String| format!("collapsed {site}\n");
+    let tab = |Saved { url, title, active, group }: &Saved| {
+        let group = group.map(|id| format!("\t{id}")).unwrap_or_default();
+        format!("{}{url}\t{title}{group}\n", if *active { "*" } else { "" })
+    };
+    let groups = session.groups.iter().map(group);
+    groups.chain(session.collapsed_sites.iter().map(site)).chain(session.tabs.iter().map(tab)).collect()
 }
 
-fn read(text: &str) -> Vec<Saved> {
-    text.lines()
-        .filter_map(|line| {
-            let (active, line) = line.strip_prefix('*').map_or((false, line), |line| (true, line));
-            let (url, title) = line.split_once('\t')?;
-            Saved::new(url, title, active)
-        })
-        .collect()
+fn read_group(text: &str) -> Option<Group> {
+    let mut parts = text.splitn(3, ' ');
+    let id = parts.next()?.parse().ok()?;
+    let state = parts.next()?;
+    let (state, color) = state.split_once(':').unwrap_or((state, ""));
+    let (collapsed, color) = (state == "collapsed", color.parse().unwrap_or_default());
+    Some(Group { id, collapsed, color, name: parts.next()?.into() })
+}
+
+fn read(text: &str) -> Session {
+    let mut session = Session::default();
+    for line in text.lines() {
+        if let Some((url, title)) = line.split_once('\t') {
+            let (active, url) = url.strip_prefix('*').map_or((false, url), |url| (true, url));
+            let (title, group) = title.split_once('\t').unwrap_or((title, ""));
+            let saved = Saved::new(url, title, active);
+            session.tabs.extend(saved.map(|saved| Saved { group: group.parse().ok(), ..saved }));
+        } else if let Some(group) = line.strip_prefix("group ") {
+            session.groups.extend(read_group(group));
+        } else if let Some(site) = line.strip_prefix("collapsed ") {
+            session.collapsed_sites.push(site.into());
+        }
+    }
+    session
 }
 
 pub fn save(file: &Path, text: &str) -> io::Result<()> {
@@ -44,7 +88,7 @@ pub fn save(file: &Path, text: &str) -> io::Result<()> {
 }
 
 /// A missing or damaged file gives no tabs.
-pub fn load(file: &Path) -> Vec<Saved> {
+pub fn load(file: &Path) -> Session {
     fs::read(file).map(|bytes| read(&String::from_utf8_lossy(&bytes))).unwrap_or_default()
 }
 
@@ -54,17 +98,27 @@ mod tests {
 
     #[test]
     fn tabs_survive_saving() {
-        let tabs = [
-            Saved::new("https://a.b/c d", "Two\tparts\nhere", false).unwrap(),
+        let tabs = vec![
+            Saved { group: Some(7), ..Saved::new("https://a.b/c d", "Two\tparts\nhere", false).unwrap() },
             Saved::new("litura://history/", "", true).unwrap(),
         ];
         assert_eq!(tabs[0].title, "Two parts here");
-        assert_eq!(read(&write(&tabs)), tabs);
+        let groups = vec![
+            Group { id: 7, name: "My  Work ".into(), collapsed: true, color: 3 },
+            Group { id: 9, name: "expanded".into(), collapsed: false, color: 0 },
+        ];
+        let session = Session { groups, collapsed_sites: vec!["a.b".into()], tabs };
+        assert_eq!(read(&write(&session)), session);
     }
 
     #[test]
     fn damaged_lines_are_skipped() {
-        assert_eq!(read("nonsense\n*\n\0\u{fffd}\nabout:blank\tx\njavascript:alert(1)\tx\n"), []);
-        assert_eq!(read("https://a.b\tkept\nhttps://cut").len(), 1);
+        let damaged =
+            "nonsense\n*\n\0\u{fffd}\nabout:blank\tx\njavascript:alert(1)\tx\ngroup\ngroup x open y\ngroup 1\n";
+        assert_eq!(read(damaged), Session::default());
+        assert_eq!(read("https://a.b\tkept\nhttps://cut").tabs, [Saved::new("https://a.b", "kept", false).unwrap()]);
+        let group = Group { id: 5, name: "Work".into(), collapsed: true, color: 0 };
+        assert_eq!(read("group 5 collapsed Work\n").groups, [group]);
+        assert_eq!(read("https://a.b\tkept\tx\n").tabs[0].group, None);
     }
 }

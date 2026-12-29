@@ -52,9 +52,10 @@ wrap_app! {
             if let Some(line) = command_line {
                 line.append_switch(Some(&"disable-chrome-login-prompt".into()));
                 // Otherwise Chromium fills in passwords as soon as a page loads, and any click there hands them to the site.
+                // It also decodes video on the processor when the graphics card is from NVIDIA.
                 let switch = CefString::from("enable-features");
                 let others = CefString::from(&line.switch_value(Some(&switch))).to_string();
-                let features = format!("{others},fill-on-account-select");
+                let features = format!("{others},fill-on-account-select,VaapiOnNvidiaGPUs");
                 line.append_switch_with_value(Some(&switch), Some(&features.trim_start_matches(',').into()));
                 // Pages would wait for the keyring to unlock, for a key that a private window has no use for.
                 if private::is_on() {

@@ -100,13 +100,14 @@ impl Shell {
 
     /// How many places the dragged tab can take beside the others that show, or a dragged edge between them.
     fn tile_places(&self) -> usize {
-        let id = match self.dragged_item() {
-            // Selected tabs replace all that show, so there is one place for them.
-            Some(Item::Tab(id)) if self.drags_selection(id) => return (self.selection().len() <= TILES) as usize,
-            Some(Item::Tab(id)) => id,
-            Some(Item::TileEdge(_)) => return EDGE_PLACES,
-            _ => return 0,
-        };
+        if let Some(Item::TileEdge(_)) = self.dragged_item() {
+            return EDGE_PLACES;
+        }
+        let Some(id) = self.lift.as_ref().filter(|lift| lift.header.is_none()).map(|lift| lift.held) else { return 0 };
+        // Selected tabs replace all that show, so there is one place for them.
+        if self.drags_selection(id) {
+            return (self.selection().len() <= TILES) as usize;
+        }
         let others = self.shown_ids().iter().filter(|other| **other != id).count();
         if (1..TILES).contains(&others) { others + 1 } else { 0 }
     }
@@ -207,6 +208,14 @@ pub fn open_tile(url: &str) {
     if let Some((id, place)) = new {
         drop_tab(id, place);
     }
+}
+
+/// The place under the pointer for the dragged tab.
+pub fn place_at(shell: &Shell, ui: &Ui, pointer: &Point) -> Option<usize> {
+    ui.tiles.places.iter().take(shell.tile_places()).position(|(_, overlay)| {
+        let Rect { x, y, width, height } = overlay.bounds();
+        (x..x + width).contains(&pointer.x) && (y..y + height).contains(&pointer.y)
+    })
 }
 
 /// What the user lets go over the pages: a tab, or the edge between two of them.
@@ -402,7 +411,8 @@ pub fn place(shell: &Shell, ui: &Ui, theme: Theme, window: &Rect) {
             if stacked { (pages.width, length(pages.height)) } else { (length(pages.width), pages.height) };
         let (x, y) = if stacked { (0, index * (height + GAP)) } else { (index * (width + GAP), 0) };
         overlay.set_bounds(Some(&Rect { x: pages.x + x, y: pages.y + y, width, height }));
-        let (radii, fill) = ((RADIUS, RADIUS), fade(theme.accent, 0.2));
+        let is_target = shell.lift.as_ref().is_some_and(|lift| lift.tile == Some(index as usize));
+        let (radii, fill) = ((RADIUS, RADIUS), fade(theme.accent, if is_target { 0.45 } else { 0.2 }));
         shape.draw(Rounded { width, height, pad: (0, 0), radii, open: (false, false), fill, outline: theme.accent });
     }
 

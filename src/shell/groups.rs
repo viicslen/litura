@@ -17,7 +17,7 @@ pub enum Key {
 }
 
 /// The id of a tab, and its group. A tab that is alone on its website has one too, but no header shows for it.
-type Place = (u32, Option<Key>);
+pub type Place = (u32, Option<Key>);
 
 /// Medium tones, which work on light and dark sidebars.
 const COLORS: [(&str, u32); 8] = [
@@ -92,15 +92,13 @@ impl Header {
     }
 
     fn count(&self, shell: &Shell) -> usize {
-        shell.places().iter().filter(|(_, key)| key.as_ref() == Some(&self.key)).count()
+        shell.rows().iter().filter(|(_, key)| key.as_ref() == Some(&self.key)).count()
     }
 
     pub fn render(&self, shell: &Shell, theme: Theme) {
         self.button.set_accessible_name(Some(&self.accessible_name(shell).as_str().into()));
         // Muted by the group's color, but dark or light enough to read.
         let color = mix(shell.group_color(&self.key, theme), theme.foreground, 0.55);
-        let faint = shell.dragged_item() == Some(Item::Group(self.id));
-        let color = fade(color, if faint { 0.6 } else { 1.0 });
         self.button.set_enabled_text_colors(color);
         let is_stacked = |tab: &Tab| tab.tiling.is_some_and(|tiling| tiling.stacked);
         let (icon, edit) = match self.key {
@@ -124,15 +122,14 @@ pub fn draw_boxes(shell: &Shell, theme: Theme) {
         row.pill.group.set(color);
         row.back.draw(Rounded { width, height, pad, radii: (RADIUS, RADIUS), open, fill, outline });
     };
-    let places = shell.places();
-    let mut tabs = shell.tabs.iter().zip(&places).peekable();
-    while let Some((tab, (_, key))) = tabs.next() {
+    let mut tabs = shell.rows().into_iter().peekable();
+    while let Some((tab, key)) = tabs.next() {
         let Some(header) = shell.headers.iter().find(|header| Some(&header.key) == key.as_ref()) else {
             draw(&tab.row, None, (false, false));
             continue;
         };
         let mut rows = vec![&header.row, &tab.row];
-        while let Some((tab, _)) = tabs.next_if(|(_, (_, other))| other == key) {
+        while let Some((tab, _)) = tabs.next_if(|(_, other)| *other == key) {
             rows.push(&tab.row);
         }
         rows.retain(|row| row.height.get() > 0);
@@ -223,14 +220,27 @@ impl Editor {
 }
 
 impl Shell {
+    /// The group of a tab while it isn't tiled.
+    fn home(&self, tab: &Tab) -> Option<Key> {
+        if !settings::current().group_by_site {
+            return tab.group.map(Key::Made);
+        }
+        address::is_web(&tab.page.url).then(|| Key::Site(history::site(&tab.page.url).into()))
+    }
+
     fn places(&self) -> Vec<Place> {
-        let site = |tab: &Tab| address::is_web(&tab.page.url).then(|| Key::Site(history::site(&tab.page.url).into()));
-        let by_site = settings::current().group_by_site;
-        let group = |tab: &Tab| if by_site { site(tab) } else { tab.group.map(Key::Made) };
         // One that is left alone keeps its tiling, for when the others are reopened.
         let tiling = |tab: &Tab| tab.tiling.filter(|tiling| self.tiled(tiling.id).count() > 1);
         let tiles = |tab: &Tab| tiling(tab).map(|tiling| Key::Tiles(tiling.id));
-        self.tabs.iter().map(|tab| (tab.id, tiles(tab).or_else(|| group(tab)))).collect()
+        self.tabs.iter().map(|tab| (tab.id, tiles(tab).or_else(|| self.home(tab)))).collect()
+    }
+
+    /// The tabs in the order of the list, with their groups. Those that the user drags are where they would land.
+    fn rows(&self) -> Vec<(&Tab, Option<Key>)> {
+        let landing = self.lift.as_ref().map(Lift::places).filter(|places| self.has_all(places));
+        let places = landing.map_or_else(|| self.places(), <[Place]>::to_vec);
+        let tab = |id: u32| self.tabs.iter().find(|tab| tab.id == id);
+        places.into_iter().filter_map(|(id, key)| Some((tab(id)?, key))).collect()
     }
 
     fn is_collapsed(&self, key: &Key) -> bool {
@@ -284,7 +294,12 @@ impl Shell {
         self.tabs.sort_by_key(|tab| places.iter().position(|(id, _)| *id == tab.id));
     }
 
-    fn set_places(&mut self, places: Vec<Place>) {
+    /// Whether these are the places of the tabs that are open now.
+    pub fn has_all(&self, places: &[Place]) -> bool {
+        self.tabs.len() == places.len() && self.tabs.iter().all(|tab| places.iter().any(|(id, _)| *id == tab.id))
+    }
+
+    pub fn set_places(&mut self, places: Vec<Place>) {
         self.tabs.sort_by_key(|tab| places.iter().position(|(id, _)| *id == tab.id));
         let tilings: Vec<Tiling> = self.tabs.iter().filter_map(|tab| tab.tiling).collect();
         for (tab, (_, key)) in self.tabs.iter_mut().zip(places) {
@@ -300,6 +315,64 @@ impl Shell {
                 _ => {}
             }
         }
+    }
+
+    /// Whether the tab has a row, even if its group is collapsed.
+    fn shows(&self, tab: &Tab, key: Option<&Key>) -> bool {
+        let is_lifted = self.lift.as_ref().is_some_and(|lift| lift.header.is_none() && lift.tabs.contains(&tab.id));
+        is_lifted || self.active == Some(tab.id) || self.asks(tab) || !key.is_some_and(|key| self.is_collapsed(key))
+    }
+
+    /// The tabs below a header.
+    pub fn grouped_tabs(&self, header: u32) -> Vec<u32> {
+        let key = self.header(header).map(|header| &header.key);
+        self.places()
+            .into_iter()
+            .filter(|(_, other)| key.is_some() && other.as_ref() == key)
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// Where lifted tabs can go, and how far below the top of the list the one in the user's hand then is. The first
+    /// is where they are now.
+    pub fn landings(&self, lifted: &[u32], held: u32, whole: bool) -> Vec<(i32, Vec<Place>)> {
+        let places = self.places();
+        let Some(at) = places.iter().position(|(id, _)| *id == held) else { return Vec::new() };
+        let by_site = settings::current().group_by_site;
+        let is_closed = |key: &Key| self.is_collapsed(key);
+        let homes: Vec<Place> = self.tabs.iter().map(|tab| (tab.id, self.home(tab))).collect();
+        let hidden: Vec<u32> = self
+            .tabs
+            .iter()
+            .zip(&places)
+            .filter(|(tab, (id, key))| (whole || !lifted.contains(id)) && !self.shows(tab, key.as_ref()))
+            .map(|(tab, _)| tab.id)
+            .collect();
+        let with_depth = |places: Vec<Place>| {
+            let places = without_lone_tiles(places, &homes);
+            (depth(&places, lifted, held, whole, whole || by_site, &hidden), places)
+        };
+        let mut found = vec![with_depth(places.clone())];
+        if by_site && !whole {
+            found.extend(
+                landings_by_site(&places, held, &homes).into_iter().filter(|places| fits(places)).map(with_depth),
+            );
+            if !is_tiled(&places[at]) {
+                // A website's tabs stay together, so one that leaves takes the others along. That can put it at the
+                // same height as another place among them, so the pointer has to go a bit further.
+                let block: Vec<u32> = places[members(&places, at)].iter().map(|(id, _)| *id).collect();
+                found.extend(landings(&places, &block, true, is_closed).into_iter().map(with_depth).map(
+                    |(y, places)| {
+                        let to = places.iter().position(|(id, _)| *id == held).unwrap_or(at);
+                        (y + (to as i32 - at as i32).signum() * ROW_HEIGHT / 4, places)
+                    },
+                ));
+            }
+        } else {
+            let possible = landings(&places, lifted, whole, is_closed).into_iter().filter(|places| fits(places));
+            found.extend(possible.map(with_depth));
+        }
+        found
     }
 
     fn header(&self, id: u32) -> Option<&Header> {
@@ -334,51 +407,110 @@ fn pass(places: &mut Vec<Place>, moved: Range<usize>, passed: Range<usize>) {
     places.splice(to..to, moved);
 }
 
-/// What the user drops, and where: the place of a tab, or of the first tab of a group.
-#[derive(Clone, Copy)]
-enum Spot {
-    Tab(usize),
-    Header(usize),
-    End,
+/// The arrangements that lifted tabs can get. They keep their group if `fixed`, and then only go where it allows them.
+fn landings(places: &[Place], lifted: &[u32], fixed: bool, is_closed: impl Fn(&Key) -> bool) -> Vec<Vec<Place>> {
+    let (held, rest): (Vec<Place>, Vec<Place>) = places.iter().cloned().partition(|(id, _)| lifted.contains(id));
+    let own = held.first().and_then(|(_, key)| key.as_ref());
+    let stays = own.is_some() && rest.iter().any(|(_, key)| key.as_ref() == own);
+    let mut found = Vec::new();
+    for at in 0..=rest.len() {
+        let above = at.checked_sub(1).and_then(|above| rest[above].1.as_ref());
+        let below = rest.get(at).and_then(|(_, key)| key.as_ref());
+        let inside = above.is_some() && above == below;
+        let mut add = |held: Vec<Place>| found.push([&rest[..at], &held, &rest[at..]].concat());
+        if fixed {
+            let allowed = if stays { above == own || below == own } else { !inside };
+            if allowed {
+                add(held.clone());
+            }
+            continue;
+        }
+        let mut join = |key: Option<&Key>| add(held.iter().map(|(id, _)| (*id, key.cloned())).collect());
+        if !inside {
+            join(None);
+        }
+        // A collapsed group only takes tabs at its end.
+        if let Some(key) = above.filter(|key| !inside || !is_closed(key)) {
+            join(Some(key));
+        }
+        if let Some(key) = below.filter(|key| !inside && !is_closed(key)) {
+            join(Some(key));
+        }
+    }
+    found
 }
 
-fn dropped(mut places: Vec<Place>, item: Spot, target: Spot, by_site: bool) -> Vec<Place> {
-    let (from, whole) = match item {
-        Spot::Tab(index) => (index, false),
-        Spot::Header(index) => (index, true),
-        Spot::End => return places,
-    };
-    let to = match target {
-        Spot::Tab(index) | Spot::Header(index) => Some(index),
-        Spot::End => None,
-    };
-    let inside = to.is_some_and(|to| members(&places, from).contains(&to));
-    let is_tiled = |index: usize| matches!(places[index].1, Some(Key::Tiles(_)));
-    if whole || by_site && !inside && !is_tiled(from) && !to.is_some_and(is_tiled) {
-        // A website's tabs stay together, so one that leaves takes the others along.
-        if !inside {
-            let end = places.len();
-            let passed = to.map_or(end..end, |to| members(&places, to));
-            let moved = members(&places, from);
-            pass(&mut places, moved, passed);
-        }
+/// Where one tab can go while websites make the groups: within its own, and into and out of tiles.
+fn landings_by_site(places: &[Place], held: u32, homes: &[Place]) -> Vec<Vec<Place>> {
+    let mut found = landings(places, &[held], false, |_| false);
+    found.retain(|places| places.iter().any(|place| place.0 == held && is_tiled(place)));
+    let home = homes.iter().find(|(id, _)| *id == held).and_then(|(_, key)| key.clone());
+    let key = |place: &Place| if place.0 == held { home.clone() } else { place.1.clone() };
+    let untiled: Vec<Place> = places.iter().map(|place| (place.0, key(place))).collect();
+    found.extend(landings(&untiled, &[held], true, |_| false));
+    found
+}
+
+fn is_tiled(place: &Place) -> bool {
+    matches!(place.1, Some(Key::Tiles(_)))
+}
+
+/// A tab whose last neighbor left the tiles returns to its group.
+fn without_lone_tiles(mut places: Vec<Place>, homes: &[Place]) -> Vec<Place> {
+    let is_lone = |place: &Place| is_tiled(place) && places.iter().filter(|(_, key)| *key == place.1).count() == 1;
+    let lone: Vec<u32> = places.iter().filter(|place| is_lone(place)).map(|(id, _)| *id).collect();
+    if lone.is_empty() {
         return places;
     }
-    let key = to.and_then(|to| places[to].1.clone());
-    let (id, _) = places.remove(from);
-    let to = if let Spot::Tab(to) = target { to } else { places.len() };
-    places.insert(to, (id, key));
+    for (id, key) in places.iter_mut().filter(|(id, _)| lone.contains(id)) {
+        *key = homes.iter().find(|(other, _)| other == id).and_then(|(_, key)| key.clone());
+    }
     gathered(places)
 }
 
-/// Brings the picked tabs to one of them, and into its group.
-fn rallied(mut places: Vec<Place>, id: u32, picked: &[u32]) -> Vec<Place> {
-    let Some(at) = places.iter().position(|(other, _)| *other == id) else { return places };
-    let key = places[at].1.clone();
-    let to = places[..at].iter().filter(|(other, _)| !picked.contains(other)).count();
-    places.retain(|(other, _)| !picked.contains(other));
-    places.splice(to..to, picked.iter().map(|id| (*id, key.clone())));
-    gathered(places)
+/// How far the middle of the row in the user's hand is from the top of the list.
+fn depth(places: &[Place], lifted: &[u32], held: u32, whole: bool, fixed: bool, hidden: &[u32]) -> i32 {
+    let mut y = 0;
+    for (index, (id, key)) in places.iter().enumerate() {
+        let is_like = |other: Option<&Place>| other.is_some_and(|(_, other)| other == key);
+        let starts = !is_like(index.checked_sub(1).map(|above| &places[above]));
+        // As in `render`, a tab that is alone on its website has no header.
+        let has_header = match key {
+            Some(Key::Made(_) | Key::Tiles(_)) => true,
+            Some(Key::Site(_)) => is_like(places.get(index + 1)),
+            None => false,
+        };
+        if starts && has_header {
+            if whole && *id == held {
+                return y + HEADER_HEIGHT / 2;
+            }
+            y += HEADER_HEIGHT;
+        }
+        if *id == held {
+            let is_other = |place: &&Place| !lifted.contains(&place.0);
+            let above = places[..index].iter().rev().find(is_other).and_then(|(_, key)| key.as_ref());
+            let below = places[index..].iter().find(is_other).and_then(|(_, key)| key.as_ref());
+            // The last place in a group and the first one after it would be at the same height.
+            let nudge = match key {
+                // Websites only leave a choice beside tiles.
+                _ if fixed && !matches!(above, Some(Key::Tiles(_))) => 0,
+                Some(_) if above == key.as_ref() => {
+                    if below == above {
+                        0
+                    } else {
+                        -ROW_HEIGHT / 4
+                    }
+                }
+                _ if above.is_some() && !(starts && has_header) => ROW_HEIGHT / 4,
+                _ => 0,
+            };
+            return y + ROW_HEIGHT / 2 + nudge;
+        }
+        if !hidden.contains(id) {
+            y += ROW_HEIGHT;
+        }
+    }
+    y
 }
 
 /// Whether no tiling has more tabs than can show together.
@@ -410,7 +542,8 @@ pub fn render() {
     let Some((shell, ui)) = snapshot() else {
         return;
     };
-    let places = shell.places();
+    let tabs = shell.rows();
+    let places: Vec<Place> = tabs.iter().map(|(tab, key)| (tab.id, key.clone())).collect();
     let has_header = |index: usize| match places[index].1 {
         Some(Key::Made(_) | Key::Tiles(_)) => true,
         Some(Key::Site(_)) => members(&places, index).len() > 1,
@@ -420,8 +553,8 @@ pub fn render() {
     let mut old = shell.headers.clone();
     let mut headers: Vec<Header> = Vec::new();
     let mut rows = Vec::new();
-    for (index, tab) in shell.tabs.iter().enumerate() {
-        let key = places[index].1.as_ref().filter(|_| has_header(index));
+    for (index, (tab, key)) in tabs.iter().enumerate() {
+        let key = key.as_ref().filter(|_| has_header(index));
         if let Some(key) = key.filter(|key| headers.last().is_none_or(|header| header.key != **key)) {
             let known = old.iter().position(|header| header.key == *key).map(|known| old.remove(known));
             let header = known.unwrap_or_else(|| Header::new(&ui, key.clone()));
@@ -429,7 +562,7 @@ pub fn render() {
             headers.push(header);
         }
         rows.push(View::from(&tab.row.pill.view));
-        let shown = shell.active == Some(tab.id) || shell.asks(tab) || !key.is_some_and(|key| shell.is_collapsed(key));
+        let shown = shell.shows(tab, key);
         tab.row.open(shown);
         if !shown {
             hidden.push(tab.id);
@@ -462,39 +595,6 @@ pub fn render() {
         }
         place += 1;
     }
-}
-
-/// A selected tab takes the others along, except to where they can't follow because websites make the groups.
-pub fn drop_on(item: Item, target: Item) {
-    update(|shell| {
-        let by_site = settings::current().group_by_site;
-        let picked = match (item, target) {
-            (Item::Tab(id), _) if by_site || !shell.is_selected(id) => Vec::new(),
-            (Item::Tab(_), Item::Tab(target)) if shell.is_selected(target) => return,
-            _ => shell.selection(),
-        };
-        let places = shell.places();
-        let spot = |item| match item {
-            Item::Tab(id) => places.iter().position(|(tab, _)| *tab == id).map(Spot::Tab),
-            Item::Group(id) => {
-                let key = &shell.header(id)?.key;
-                places.iter().position(|(_, other)| other.as_ref() == Some(key)).map(Spot::Header)
-            }
-            Item::AfterTabs => Some(Spot::End),
-            _ => None,
-        };
-        let dragged = if let Item::Tab(id) = item { Some(id) } else { None };
-        if let Some((item, target)) = spot(item).zip(spot(target)) {
-            let mut places = dropped(places, item, target, by_site);
-            if let Some(id) = dragged.filter(|_| !picked.is_empty()) {
-                places = rallied(places, id, &picked);
-            }
-            if fits(&places) {
-                shell.set_places(places);
-            }
-        }
-    });
-    super::render();
 }
 
 pub fn move_active(step: isize) {
@@ -682,55 +782,67 @@ mod tests {
         assert_eq!(shown(gathered(Vec::new())), "");
     }
 
-    #[test]
-    fn tabs_join_the_group_they_are_dropped_on() {
-        let drop = |groups, item, target| shown(dropped(places(groups), item, target, false));
-        assert_eq!(drop(".aa.", Spot::Tab(0), Spot::Tab(1)), "1a 0a 2a 3.");
-        assert_eq!(drop(".aa.", Spot::Tab(3), Spot::Header(1)), "0. 1a 2a 3a");
-        assert_eq!(drop("aa..", Spot::Tab(0), Spot::Tab(3)), "1a 2. 3. 0.");
-        assert_eq!(drop("aa..", Spot::Tab(0), Spot::End), "1a 2. 3. 0.");
-        assert_eq!(drop("...", Spot::Tab(2), Spot::Tab(0)), "2. 0. 1.");
+    fn tiled(groups: &str) -> Vec<Place> {
+        let tiles = |(id, key)| (id, if key == Some(Key::Site("t".into())) { Some(Key::Tiles(1)) } else { key });
+        places(groups).into_iter().map(tiles).collect()
     }
 
     #[test]
     fn tiles_take_and_release_single_tabs() {
-        let tiled = |groups: &str| {
-            let tiles = |(id, key)| (id, if key == Some(Key::Site("t".into())) { Some(Key::Tiles(1)) } else { key });
-            places(groups).into_iter().map(tiles).collect::<Vec<_>>()
+        let shown = |places: Vec<Place>| {
+            let key = |(id, key)| (id, if key == Some(Key::Tiles(1)) { Some(Key::Site("t".into())) } else { key });
+            shown(places.into_iter().map(key).collect())
         };
-        for by_site in [false, true] {
-            let drop = |groups, item, target| dropped(tiled(groups), item, target, by_site);
-            assert_eq!(drop("tta", Spot::Tab(2), Spot::Tab(0)), [2, 0, 1].map(|id| (id, Some(Key::Tiles(1)))));
-            let left = drop("ttt.", Spot::Tab(0), Spot::Tab(3));
-            assert_eq!(left.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [1, 2, 3, 0]);
-            assert_eq!(left[3].1, None);
-        }
+        let landed = |groups, held| -> Vec<String> {
+            landings_by_site(&tiled(groups), held, &places("ab.a")).into_iter().map(shown).collect()
+        };
+        assert_eq!(
+            landed("tt.a", 2),
+            ["2t 0t 1t 3a", "0t 2t 1t 3a", "0t 1t 2t 3a", "2. 0t 1t 3a", "0t 1t 2. 3a", "0t 1t 3a 2."]
+        );
+        // Out of the tiles, it only goes to its own website.
+        assert_eq!(landed("tt.a", 0), ["0t 1t 2. 3a", "1t 0t 2. 3a", "1t 2. 0a 3a", "1t 2. 3a 0a"]);
+        assert_eq!(shown(without_lone_tiles(tiled("t..a"), &places("ab.a"))), "0a 3a 1. 2.");
         assert!(fits(&tiled("tttt.aaaaa")) && !fits(&tiled("ttttt")));
     }
 
-    #[test]
-    fn selected_tabs_follow_the_dragged_one() {
-        let drop = |groups, from, target, picked: &[u32]| {
-            shown(rallied(dropped(places(groups), Spot::Tab(from), target, false), from as u32, picked))
-        };
-        assert_eq!(drop("....aa", 1, Spot::Tab(4), &[0, 1, 3]), "2. 4a 0a 1a 3a 5a");
-        assert_eq!(drop("..aa.", 4, Spot::Header(2), &[0, 4]), "1. 2a 3a 0a 4a");
-        assert_eq!(drop("aab.", 1, Spot::End, &[0, 1, 2]), "3. 0. 1. 2.");
-        assert_eq!(drop("....", 3, Spot::Tab(0), &[2, 3]), "2. 3. 0. 1.");
+    fn landed(groups: &str, lifted: &[u32], fixed: bool) -> Vec<String> {
+        let closed = |key: &Key| *key == Key::Site("c".into());
+        landings(&places(groups), lifted, fixed, closed).into_iter().map(shown).collect()
     }
 
     #[test]
-    fn whole_groups_move_past_others() {
-        let drop = |groups, item, target| shown(dropped(places(groups), item, target, false));
-        assert_eq!(drop("aabb.", Spot::Header(0), Spot::Tab(2)), "2b 3b 0a 1a 4.");
-        assert_eq!(drop(".aabb", Spot::Header(3), Spot::Header(1)), "0. 3b 4b 1a 2a");
-        assert_eq!(drop("aab", Spot::Header(0), Spot::End), "2b 0a 1a");
-        assert_eq!(drop("aab", Spot::Header(0), Spot::Tab(1)), "0a 1a 2b");
-        // Tabs of a website never leave it.
-        let drop = |groups, item, target| shown(dropped(places(groups), item, target, true));
-        assert_eq!(drop("aab.", Spot::Tab(0), Spot::Tab(2)), "2b 0a 1a 3.");
-        assert_eq!(drop("aab.", Spot::Tab(0), Spot::Tab(1)), "1a 0a 2b 3.");
-        assert_eq!(drop("aab.", Spot::Tab(3), Spot::Tab(1)), "3. 0a 1a 2b");
+    fn tabs_land_in_and_between_groups() {
+        assert_eq!(landed(".a", &[0], false), ["0. 1a", "0a 1a", "1a 0.", "1a 0a"]);
+        assert_eq!(landed("aa", &[0], false), ["0. 1a", "0a 1a", "1a 0.", "1a 0a"]);
+        assert_eq!(landed("aa.", &[2], false), ["2. 0a 1a", "2a 0a 1a", "0a 2a 1a", "0a 1a 2.", "0a 1a 2a"]);
+        assert_eq!(landed("cc.", &[2], false), ["2. 0c 1c", "0c 1c 2.", "0c 1c 2c"]);
+        assert_eq!(landed("...", &[0, 2], false), ["0. 2. 1.", "1. 0. 2."]);
+        assert_eq!(landed(".", &[0], false), ["0."]);
+    }
+
+    #[test]
+    fn whole_groups_land_between_others() {
+        assert_eq!(landed("aabb.", &[0, 1], true), ["0a 1a 2b 3b 4.", "2b 3b 0a 1a 4.", "2b 3b 4. 0a 1a"]);
+        // One tab of a website only moves among the others.
+        assert_eq!(landed("aab.", &[0], true), ["0a 1a 2b 3.", "1a 0a 2b 3."]);
+        assert_eq!(landed("aab.", &[3], true), ["3. 0a 1a 2b", "0a 1a 3. 2b", "0a 1a 2b 3."]);
+    }
+
+    #[test]
+    fn each_landing_has_its_own_height() {
+        let depths = |groups: &str, lifted: &[u32]| -> Vec<i32> {
+            let landings = landings(&places(groups), lifted, false, |_| false);
+            landings.iter().map(|places| depth(places, lifted, lifted[0], false, false, &[])).collect()
+        };
+        let (row, middle, nudge) = (ROW_HEIGHT, ROW_HEIGHT / 2, ROW_HEIGHT / 4);
+        assert_eq!(depths("...", &[0]), [middle, row + middle, 2 * row + middle]);
+        let end = HEADER_HEIGHT + 2 * row + middle;
+        let within = [HEADER_HEIGHT + middle, HEADER_HEIGHT + row + middle];
+        assert_eq!(depths("aa.", &[2]), [middle, within[0], within[1], end + nudge, end - nudge]);
+        // A collapsed group is only as high as its header, and one in the user's hand counts from there.
+        assert_eq!(depth(&places("aa."), &[2], 2, false, false, &[0, 1]), HEADER_HEIGHT + middle + nudge);
+        assert_eq!(depth(&places(".aa"), &[1, 2], 1, true, true, &[]), row + HEADER_HEIGHT / 2);
     }
 
     #[test]

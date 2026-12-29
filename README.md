@@ -40,6 +40,7 @@ Pages from your history come first, then searches from Google, DuckDuckGo, Brave
 - **Private windows.** Litura forgets what you do in one. The data stays in memory until you close it, and only downloaded files remain.
 - **Tabs that come back.** Litura opens with the tabs you had, and loads each one when you select it. Drag tabs to sort them, and mute the ones that play sound.
 - **Less memory.** Pages you haven't used for 30 minutes are unloaded. Pages that play media or contain typed text stay loaded.
+- **Hardware acceleration.** Pages are drawn and videos decoded on the graphics card, when its driver supports it. NVIDIA cards need `nvidia-vaapi-driver` for videos.
 - **Downloads and permission prompts** in the same style as the rest.
 - **Light and dark**, following the system or fixed.
 

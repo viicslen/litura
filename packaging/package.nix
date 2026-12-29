@@ -1,6 +1,6 @@
 {
   lib, stdenv, rustPlatform, callPackage, makeBinaryWrapper, pkg-config, aws-lc, sqlite, xdg-utils, gsettings-desktop-schemas,
-  alsa-lib, at-spi2-core, cairo, cups, dbus, expat, glib, gtk3, libdrm, libgbm, libGL, libxkbcommon, nspr, nss, pango,
+  alsa-lib, at-spi2-core, cairo, cups, dbus, expat, glib, gtk3, libdrm, libgbm, libGL, libva, libxkbcommon, nspr, nss, pango,
   systemd, vulkan-loader, wayland, libx11, libxcb, libxcomposite, libxdamage, libxext, libxfixes, libxrandr,
   engines ? callPackage ./engines.nix { },
   engine ? engines.codecs,
@@ -9,7 +9,7 @@ let
   cefVersion = lib.last (lib.splitString "+" (lib.findFirst (package: package.name == "cef-dll-sys") null
     (lib.importTOML ../Cargo.lock).package).version);
   libraries = lib.makeLibraryPath [
-    alsa-lib at-spi2-core cairo cups dbus expat glib gtk3 libdrm libgbm libGL libxkbcommon nspr nss pango
+    alsa-lib at-spi2-core cairo cups dbus expat glib gtk3 libdrm libgbm libGL libva libxkbcommon nspr nss pango
     systemd vulkan-loader wayland libx11 libxcb libxcomposite libxdamage libxext libxfixes libxrandr sqlite stdenv.cc.cc
   ];
 in

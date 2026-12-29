@@ -11,6 +11,7 @@ use crate::{
 use cef::{wrapper::stream_resource_handler::StreamResourceHandler, *};
 use std::collections::BTreeMap;
 
+mod bookmarks;
 mod clear_data;
 mod downloads;
 mod extensions;
@@ -23,6 +24,7 @@ const SCHEME: &str = "litura";
 pub enum Page {
     Settings,
     History,
+    Bookmarks,
     Downloads,
     Extensions,
     ClearData,
@@ -41,6 +43,7 @@ impl Page {
         match self {
             Self::Settings => "litura://settings/",
             Self::History => "litura://history/",
+            Self::Bookmarks => "litura://bookmarks/",
             Self::Downloads => "litura://downloads/",
             Self::Extensions => "litura://extensions/",
             Self::ClearData => "litura://clear-data/",
@@ -53,6 +56,7 @@ impl Page {
         [
             Self::Settings,
             Self::History,
+            Self::Bookmarks,
             Self::Downloads,
             Self::Extensions,
             Self::ClearData,
@@ -67,6 +71,7 @@ impl Page {
         match self {
             Self::Settings => paint::GEAR,
             Self::History => paint::HISTORY,
+            Self::Bookmarks => paint::STAR,
             Self::Downloads => paint::DOWNLOAD,
             Self::Extensions => paint::PUZZLE,
             Self::ClearData => paint::TRASH,
@@ -79,6 +84,7 @@ impl Page {
     pub fn script(self, command: &str, values: &[String]) -> Option<Script> {
         match self {
             Self::Settings | Self::History => None,
+            Self::Bookmarks => bookmarks::script(command, values),
             Self::Downloads => downloads::script(command, values),
             Self::Extensions => extensions::script(command, values),
             Self::ClearData => clear_data::script(command, values),
@@ -91,6 +97,7 @@ impl Page {
         match self {
             Self::Settings => include_str!("pages/settings.html"),
             Self::History => include_str!("pages/history.html"),
+            Self::Bookmarks => include_str!("pages/bookmarks.html"),
             Self::Downloads => include_str!("pages/downloads.html"),
             Self::Extensions => include_str!("pages/extensions.html"),
             Self::ClearData => include_str!("pages/clear-data.html"),
@@ -101,11 +108,12 @@ impl Page {
 }
 
 /// Other pages, reachable from the settings and from each other.
-pub const LINKS: [(&str, &str, &str); 6] = [
+pub const LINKS: [(&str, &str, &str); 7] = [
     ("Extensions", "Add, remove or turn off extensions.", "litura://extensions/"),
     ("Clear Browsing Data", "Delete history, cookies and cached files.", "litura://clear-data/"),
     ("Passwords", "View and manage saved passwords.", "litura://passwords/"),
     ("Site Permissions", "What sites may use, such as your camera and notifications.", "litura://permissions/"),
+    ("Bookmarks", "Pages you saved, with import and export.", Page::Bookmarks.url()),
     ("Downloads", "Files you downloaded, and where they are.", "litura://downloads/"),
     ("All Chromium Settings", "Everything else, such as languages and the download folder.", "chrome://settings"),
 ];
@@ -134,6 +142,8 @@ pub enum Command {
         option: usize,
     },
     OpenLink(usize),
+    /// To save passwords of this site.
+    OfferAgain(String),
     RemoveApp(u32),
     OpenDownload {
         id: u32,
@@ -152,6 +162,9 @@ fn command(page: Page, text: &str) -> Option<Command> {
     let name = parts.next()?;
     if page == Page::Downloads && matches!(name, "file" | "folder") {
         return Some(Command::OpenDownload { id: parts.next()?.parse().ok()?, in_folder: name == "folder" });
+    }
+    if page == Page::Passwords && name == "offer" {
+        return Some(Command::OfferAgain(address::percent_decode(parts.next()?)));
     }
     if !matches!(page, Page::Settings | Page::History) && name != "open" {
         return Some(Command::Ask(page, name.into(), parts.map(address::percent_decode).collect()));
@@ -188,6 +201,11 @@ pub fn delete_script(url: &str, seen: i64) -> String {
 
 fn base64(png: &[u8]) -> String {
     CefString::from(&base64_encode(Some(png))).to_string()
+}
+
+pub fn icons_script(icons: &BTreeMap<String, Vec<u8>>) -> String {
+    let icons = icons.iter().map(|(site, png)| format!("[{site:?},{:?}],", base64(png)));
+    format!("window.icons?.([{}])", icons.collect::<String>())
 }
 
 pub fn history_script(typed: &str, visits: &[Visit], icons: &BTreeMap<String, Vec<u8>>, more: bool) -> String {

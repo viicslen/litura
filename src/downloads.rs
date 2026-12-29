@@ -3,6 +3,8 @@
 use crate::shell;
 use cef::*;
 use std::{
+    cell::RefCell,
+    ffi::OsStr,
     fs::{self, File},
     io::{self, ErrorKind},
     path::{Path, PathBuf},
@@ -52,16 +54,30 @@ impl Download {
     }
 }
 
-/// Opens a file or a folder in the user's program for it.
-pub fn open(path: &Path) {
+/// Opens a file, a folder or a link in the user's program for it.
+pub fn open(target: impl AsRef<OsStr>) {
     let mut open = Command::new("xdg-open");
     // The libraries that this browser needs can break other programs.
-    open.arg(path).env_remove("LD_LIBRARY_PATH");
+    open.arg(target).env_remove("LD_LIBRARY_PATH");
     thread::spawn(move || {
         if let Err(error) = open.status() {
-            eprintln!("Could not open a download: {error}");
+            eprintln!("Could not open another app: {error}");
         }
     });
+}
+
+thread_local! {
+    /// Addresses that the user wants to save under a name of their choice.
+    static SAVE_AS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Those whose place the user is choosing.
+    static CHOOSING: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn save_as(browser: &Browser, url: &str) {
+    if let Some(host) = browser.host() {
+        SAVE_AS.with_borrow_mut(|urls| urls.push(url.into()));
+        host.start_download(Some(&url.into()));
+    }
 }
 
 fn size(bytes: i64) -> String {
@@ -138,6 +154,16 @@ wrap_download_handler! {
             let (Some(browser), Some(item), Some(callback)) = (browser, item, callback) else { return 0 };
             let name = suggested_name.map(CefString::to_string).unwrap_or_default();
             let folder = folder();
+            let url = CefString::from(&item.original_url()).to_string();
+            let choose = SAVE_AS.with_borrow_mut(|urls| {
+                urls.iter().position(|known| *known == url).map(|index| urls.swap_remove(index))
+            });
+            if choose.is_some() {
+                CHOOSING.with_borrow_mut(|downloads| downloads.push(item.id()));
+                let suggested = folder.join(Path::new(&name).file_name().unwrap_or("download".as_ref()));
+                callback.cont(Some(&CefString::from(suggested.to_string_lossy().as_ref())), 1);
+                return 1;
+            }
             shell::download_starting(item.id());
             let reserved = reserve(&folder, &name);
             let state = if reserved.is_ok() { State::Running } else { State::Failed(NOT_WRITABLE) };
@@ -153,11 +179,26 @@ wrap_download_handler! {
 
         fn on_download_updated(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             item: Option<&mut DownloadItem>,
             callback: Option<&mut DownloadItemCallback>,
         ) {
             let Some(item) = item else { return };
+            let path = PathBuf::from(CefString::from(&item.full_path()).to_string());
+            let chosen = path.is_absolute() || item.is_canceled() != 0;
+            let was_choosing = chosen
+                && CHOOSING.with_borrow_mut(|downloads| {
+                    let index = downloads.iter().position(|id| *id == item.id());
+                    index.map(|index| downloads.swap_remove(index)).is_some()
+                });
+            if let Some(browser) = browser
+                && was_choosing
+                && item.is_canceled() == 0
+            {
+                let (id, total) = (item.id(), item.total_bytes());
+                let state = State::Running;
+                shell::download_started(browser, Download { id, browser: browser.identifier(), path, state, received: 0, total, callback: None });
+            }
             let state = if item.is_canceled() != 0 {
                 None
             } else if item.is_complete() != 0 {

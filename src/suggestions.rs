@@ -1,7 +1,7 @@
 //! Suggestions for the address bar, from Chromium's own history and from the chosen search engine.
 
 use crate::{
-    address,
+    address, bookmarks,
     pages::Page,
     settings::{self, Search},
     shell,
@@ -23,17 +23,18 @@ pub struct Suggestion {
     pub title: Option<String>,
     /// What stands beside the title.
     pub note: String,
+    pub bookmarked: bool,
 }
 
 impl Suggestion {
     pub fn search(text: &str) -> Self {
-        Self { text: text.into(), url: address::search_url(text), title: None, note: String::new() }
+        Self { text: text.into(), url: address::search_url(text), title: None, note: String::new(), bookmarked: false }
     }
 
     fn page(url: String, title: String) -> Self {
         let address = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest).trim_end_matches('/').to_owned();
         let (title, note) = if title.is_empty() { (address, String::new()) } else { (title, address) };
-        Self { text: url.clone(), url, title: Some(title), note }
+        Self { text: url.clone(), url, title: Some(title), note, bookmarked: false }
     }
 
     pub fn all_history() -> Self {
@@ -47,8 +48,14 @@ impl Suggestion {
     }
 }
 
+/// Bookmarks come before other visited pages.
 pub fn visited(history: &Path, typed: &str) -> Vec<Suggestion> {
-    read(history, |database| find(database, typed))
+    let bookmarks = bookmarks::matching(typed).into_iter();
+    let mut pages: Vec<Suggestion> =
+        bookmarks.map(|known| Suggestion { bookmarked: true, ..Suggestion::page(known.url, known.title) }).collect();
+    let visited = read(history, |database| find(database, typed));
+    pages.extend(visited.into_iter().filter(|page| !bookmarks::has(&page.url)));
+    pages
 }
 
 /// The last visited pages with every typed word in their address or title.

@@ -9,7 +9,7 @@ use cef::*;
 use std::{cell::RefCell, collections::VecDeque};
 
 struct Question {
-    page: &'static str,
+    page: String,
     /// JavaScript that ends in a string or a promise of one.
     script: String,
     then: Box<dyn FnOnce(Result<String, String>)>,
@@ -36,14 +36,21 @@ thread_local! {
 /// Answers one question at a time, in order.
 // shortcut: if Chromium's page crashes during a question, later ones wait forever. Restart the queue from
 // `on_render_process_terminated` if that ever happens.
-pub fn ask(page: &'static str, script: String, then: impl FnOnce(Result<String, String>) + 'static) {
-    WORKER.with_borrow_mut(|worker| worker.waiting.push_back(Question { page, script, then: Box::new(then) }));
+pub fn ask(page: &str, script: String, then: impl FnOnce(Result<String, String>) + 'static) {
+    WORKER.with_borrow_mut(|worker| {
+        worker.waiting.push_back(Question { page: page.into(), script, then: Box::new(then) })
+    });
     advance();
 }
 
-/// Whether all questions are answered, but one of Chromium's pages is still loaded.
+/// Whether all questions are answered, but one of Chromium's or an extension's pages is still loaded.
 pub fn is_done() -> bool {
-    WORKER.with_borrow(|worker| worker.waiting.is_empty() && worker.loaded.starts_with("chrome://"))
+    WORKER.with_borrow(|worker| worker.waiting.is_empty() && worker.loaded.starts_with("chrome"))
+}
+
+/// Whether the hidden page loads because of a question.
+pub fn is_asking() -> bool {
+    WORKER.with_borrow(|worker| !worker.waiting.is_empty())
 }
 
 pub fn page_loading(browser: &Browser) {
@@ -81,9 +88,9 @@ fn advance() {
         let Some(Question { page, script, .. }) = worker.waiting.front() else {
             return worker.borrowed_from.take().map(Step::Load);
         };
-        if !worker.loaded.starts_with(page) {
+        if !worker.loaded.starts_with(page.as_str()) {
             worker.borrowed_from = worker.borrowed_from.take().or(users);
-            return Some(Step::Load((*page).into()));
+            return Some(Step::Load(page.clone()));
         }
         worker.last_id += 1;
         worker.asked = Some(worker.last_id);
@@ -103,8 +110,21 @@ fn advance() {
     }
 }
 
+/// Sends a command of the DevTools protocol. It runs even if nobody waits for the answer.
+pub fn send(browser: &Browser, message: &str) {
+    if let Some(host) = browser.host() {
+        host.send_dev_tools_message(Some(message.as_bytes()));
+    }
+}
+
+pub fn json(text: &str) -> String {
+    let Some(mut value) = value_create() else { return "\"\"".into() };
+    value.set_string(Some(&text.into()));
+    CefString::from(&write_json(Some(&mut value), JsonWriterOptions::default())).to_string()
+}
+
 /// The answer looks like `{"result": {"value": …}}`, with `exceptionDetails` when the script failed.
-fn read(answer: &[u8]) -> Result<String, String> {
+pub fn read(answer: &[u8]) -> Result<String, String> {
     let value = || {
         // Each part is only valid while the one around it is alive.
         let parsed = parse_json_buffer(Some(answer), JsonParserOptions::default())?;

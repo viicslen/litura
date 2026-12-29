@@ -1,5 +1,5 @@
 use crate::settings;
-use std::net::Ipv4Addr;
+use std::{net::Ipv4Addr, path::Path};
 
 /// Turns what was typed in the address bar into a URL, or a web search if it isn't an address.
 pub fn to_url(input: &str) -> Option<String> {
@@ -19,6 +19,16 @@ pub fn to_url(input: &str) -> Option<String> {
     }
     let scheme = if is_domain { "https" } else { "http" };
     Some(format!("{scheme}://{input}"))
+}
+
+/// An address or file that another program asks to open, or nothing if a website or file isn't behind it.
+pub fn from_outside(argument: &str, folder: &Path) -> Option<String> {
+    let file = folder.join(argument);
+    if !argument.is_empty() && file.exists() {
+        let path = file.to_str()?.split('/').map(percent_encode).collect::<Vec<_>>().join("/");
+        return Some(format!("file://{path}"));
+    }
+    to_url(argument).filter(|url| is_web(url) || url.starts_with("file:///"))
 }
 
 pub fn search_url(text: &str) -> String {
@@ -114,5 +124,21 @@ mod tests {
             assert!(!is_search(expected), "{engine:?}");
             assert!(!is_search("example.com"), "{engine:?}");
         }
+    }
+
+    #[test]
+    fn other_programs_open_only_websites_and_files() {
+        let folder = std::env::temp_dir();
+        let open = |argument: &str| from_outside(argument, &folder);
+        assert_eq!(open("https://a.b/c").as_deref(), Some("https://a.b/c"));
+        assert_eq!(open("a.b").as_deref(), Some("https://a.b"));
+        for refused in ["litura://settings/", "chrome://settings", "data://x", "about:blank", ""] {
+            assert_eq!(open(refused), None, "{refused}");
+        }
+        let file = folder.join(format!("a #{}.html", std::process::id()));
+        std::fs::write(&file, "").unwrap();
+        let name = file.file_name().unwrap().to_str().unwrap();
+        assert!(open(name).unwrap().starts_with("file:///") && open(name).unwrap().contains("/a%20%23"));
+        std::fs::remove_file(file).unwrap();
     }
 }

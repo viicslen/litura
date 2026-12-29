@@ -50,14 +50,14 @@ pub fn address(profile: &Path, page: i64) -> Option<String> {
     found.into_iter().next()
 }
 
-fn site(url: &str) -> &str {
+pub fn site(url: &str) -> &str {
     let host = address::host(url);
     host.strip_prefix("www.").unwrap_or(host)
 }
 
 /// One icon for each site.
-pub fn icons(profile: &Path, visits: &[Visit]) -> BTreeMap<String, Vec<u8>> {
-    let pages: BTreeMap<&str, &str> = visits.iter().map(|visit| (site(&visit.url), visit.url.as_str())).collect();
+pub fn icons<'a>(profile: &Path, urls: impl Iterator<Item = &'a str>) -> BTreeMap<String, Vec<u8>> {
+    let pages: BTreeMap<&str, &str> = urls.map(|url| (site(url), url)).collect();
     let icons = read(&profile.join("Favicons"), |database| {
         let mut query = database.prepare(
             "SELECT image_data FROM icon_mapping JOIN favicon_bitmaps USING (icon_id)

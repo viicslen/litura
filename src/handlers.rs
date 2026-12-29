@@ -1,14 +1,23 @@
 //! What CEF tells us about pages, forwarded to the shell.
 
 use crate::{
-    address, downloads::PageDownloads, internal, pages, permissions::PagePermissions, settings, settings::Appearance,
+    address,
+    downloads::PageDownloads,
+    internal,
+    menu::PageMenu,
+    pages,
+    permissions::PagePermissions,
+    questions::{self, PageDialogs},
+    saving,
+    settings::{self, Appearance},
     shell, unloading,
 };
 use cef::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 thread_local! {
-    static OPEN_BROWSERS: Cell<usize> = const { Cell::new(0) };
+    /// All open pages by their id, and whether each is one of our tabs' kind.
+    static OPEN_BROWSERS: RefCell<Vec<(i32, bool)>> = const { RefCell::new(Vec::new()) };
     /// Whether the popup being created asked for its own window. CEF creates it right after `on_before_popup`.
     static POPUP_WINDOW: Cell<bool> = const { Cell::new(false) };
 }
@@ -107,6 +116,49 @@ wrap_client! {
         fn focus_handler(&self) -> Option<FocusHandler> {
             Some(PageFocus::new())
         }
+        fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
+            Some(PageDialogs::new())
+        }
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            Some(PageMenu::new())
+        }
+        fn find_handler(&self) -> Option<FindHandler> {
+            Some(PageFind::new())
+        }
+        fn on_process_message_received(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _source_process: ProcessId,
+            message: Option<&mut ProcessMessage>,
+        ) -> i32 {
+            let (Some(browser), Some(frame), Some(message)) = (browser, frame, message) else { return 0 };
+            if CefString::from(&message.name()).to_string() == saving::SELECTED {
+                saving::field_selected(browser, frame);
+                return 1;
+            }
+            unloading::page_said(browser, frame, message) as _
+        }
+    }
+}
+
+wrap_find_handler! {
+    struct PageFind;
+
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            browser: Option<&mut Browser>,
+            _identifier: i32,
+            count: i32,
+            _selection_rect: Option<&Rect>,
+            active_match_ordinal: i32,
+            _final_update: i32,
+        ) {
+            if let Some(browser) = browser {
+                shell::matches_found(browser, count, active_match_ordinal);
+            }
+        }
     }
 }
 
@@ -124,26 +176,37 @@ wrap_client! {
     }
 }
 
-fn browser_opened() {
-    OPEN_BROWSERS.set(OPEN_BROWSERS.get() + 1);
+pub fn browser_opened(browser: &Browser) {
+    OPEN_BROWSERS.with_borrow_mut(|open| open.push((browser.identifier(), !is_chrome(browser))));
 }
 
-fn browser_closed() {
-    OPEN_BROWSERS.set(OPEN_BROWSERS.get() - 1);
-    if OPEN_BROWSERS.get() == 0 {
+pub fn browser_closed(browser: &Browser) {
+    let none_left = OPEN_BROWSERS.with_borrow_mut(|open| {
+        open.retain(|(id, _)| *id != browser.identifier());
+        open.is_empty()
+    });
+    if none_left {
         quit_message_loop();
     }
+}
+
+/// How many pages of our tabs' kind opened before this one, if it's one itself.
+pub fn older_pages(browser: &Browser) -> Option<usize> {
+    let id = browser.identifier();
+    OPEN_BROWSERS.with_borrow(|open| {
+        open.contains(&(id, true)).then(|| open.iter().filter(|(other, ours)| *ours && *other < id).count())
+    })
 }
 
 wrap_life_span_handler! {
     struct ChromeWindowLifeSpan;
 
     impl LifeSpanHandler {
-        fn on_after_created(&self, _browser: Option<&mut Browser>) {
-            browser_opened();
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            browser.iter().for_each(|browser| browser_opened(browser));
         }
-        fn on_before_close(&self, _browser: Option<&mut Browser>) {
-            browser_closed();
+        fn on_before_close(&self, browser: Option<&mut Browser>) {
+            browser.iter().for_each(|browser| browser_closed(browser));
         }
     }
 }
@@ -222,8 +285,8 @@ wrap_life_span_handler! {
             from_chrome as _
         }
 
-        fn on_after_created(&self, _browser: Option<&mut Browser>) {
-            browser_opened();
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            browser.iter().for_each(|browser| browser_opened(browser));
         }
 
         fn do_close(&self, browser: Option<&mut Browser>) -> i32 {
@@ -233,9 +296,9 @@ wrap_life_span_handler! {
 
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             if let Some(browser) = browser {
-                shell::page_left(browser);
+                shell::page_closed(browser);
+                browser_closed(browser);
             }
-            browser_closed();
         }
     }
 }
@@ -271,6 +334,12 @@ wrap_display_handler! {
         fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {
             if let Some(browser) = browser {
                 shell::page_title(browser, text(title));
+            }
+        }
+
+        fn on_fullscreen_mode_change(&self, browser: Option<&mut Browser>, fullscreen: i32) {
+            if let Some(browser) = browser {
+                shell::page_filling(browser, fullscreen != 0);
             }
         }
 
@@ -317,9 +386,10 @@ wrap_load_handler! {
             shell::navigation_changed();
         }
 
-        fn on_load_end(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _status: i32) {
+        fn on_load_end(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, status: i32) {
             let Some(browser) = browser.filter(|_| frame.is_some_and(|frame| frame.is_main() != 0)) else { return };
             internal::page_loaded(browser);
+            saving::page_loaded(browser, status);
             if let Some((page, _)) = pages::shown(browser) {
                 shell::own_page_loaded(browser, page);
             }
@@ -334,15 +404,19 @@ wrap_load_handler! {
 
         fn on_load_error(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             error_code: Errorcode,
             error_text: Option<&CefString>,
-            _failed_url: Option<&CefString>,
+            failed_url: Option<&CefString>,
         ) {
             // Stopped loads and downloads report as aborted.
             let aborted = error_code == Errorcode::from(sys::cef_errorcode_t::ERR_ABORTED);
             if let Some(frame) = frame && frame.is_main() != 0 && !aborted {
+                // So that a reload tries the address that failed, not the one before it.
+                if let Some(browser) = browser {
+                    shell::page_url(browser, text(failed_url));
+                }
                 show_error(
                     frame,
                     "This Page Didn’t Load",
@@ -364,7 +438,7 @@ wrap_request_handler! {
             browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             request: Option<&mut Request>,
-            _user_gesture: i32,
+            user_gesture: i32,
             is_redirect: i32,
         ) -> i32 {
             let (Some(browser), Some(frame), Some(request)) = (browser, frame, request) else { return 0 };
@@ -373,11 +447,47 @@ wrap_request_handler! {
             if is_redirect != 0 && pages::Page::at(&url).is_some() {
                 return 1;
             }
+            // Chromium's list of accounts at a sign-in field ends in a link to its own password page.
+            let is_manager = url.starts_with("chrome://password-manager/");
+            if is_manager && shell::is_hidden_chrome(browser) && !internal::is_asking() {
+                shell::open_passwords();
+                return 1;
+            }
+            let from = CefString::from(&frame.url()).to_string();
+            if questions::open_app(browser, &from, &url, user_gesture != 0) {
+                return 1;
+            }
             let leaves_chrome = frame.is_main() != 0 && is_chrome(browser) && address::is_web(&url);
             if leaves_chrome {
                 shell::open_tab_later(url);
             }
             leaves_chrome as _
+        }
+
+        fn auth_credentials(
+            &self,
+            browser: Option<&mut Browser>,
+            origin_url: Option<&CefString>,
+            is_proxy: i32,
+            host: Option<&CefString>,
+            _port: i32,
+            realm: Option<&CefString>,
+            _scheme: Option<&CefString>,
+            callback: Option<&mut AuthCallback>,
+        ) -> i32 {
+            questions::sign_in(browser, origin_url, is_proxy != 0, host, realm, callback)
+        }
+
+        fn on_certificate_error(
+            &self,
+            browser: Option<&mut Browser>,
+            cert_error: Errorcode,
+            request_url: Option<&CefString>,
+            _ssl_info: Option<&mut Sslinfo>,
+            callback: Option<&mut Callback>,
+        ) -> i32 {
+            let (Some(browser), Some(callback)) = (browser, callback) else { return 0 };
+            questions::certificate(browser, cert_error, &text(request_url), callback) as _
         }
 
         fn on_open_urlfrom_tab(

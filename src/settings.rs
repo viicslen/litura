@@ -53,10 +53,19 @@ pub struct Settings {
     /// Minutes until a hidden page is unloaded, or nothing to keep all pages.
     pub unload_after: Option<u64>,
     pub appearance: Appearance,
+    /// Whether the tabs come back at the next start.
+    pub restore: bool,
+    pub save_passwords: bool,
 }
 
-const DEFAULTS: Settings =
-    Settings { search: Search::Google, suggest: true, unload_after: Some(30), appearance: Appearance::System };
+const DEFAULTS: Settings = Settings {
+    search: Search::Google,
+    suggest: true,
+    unload_after: Some(30),
+    appearance: Appearance::System,
+    restore: true,
+    save_passwords: true,
+};
 
 /// One option of one setting.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,6 +74,8 @@ pub enum Choice {
     Suggest(bool),
     UnloadAfter(Option<u64>),
     Appearance(Appearance),
+    Restore(bool),
+    SavePasswords(bool),
 }
 
 pub struct Row {
@@ -75,7 +86,13 @@ pub struct Row {
 }
 
 /// Every setting as the user sees it. The file uses the same names and options, so renaming one resets it.
-pub const ROWS: [Row; 4] = [
+pub const ROWS: [Row; 6] = [
+    Row {
+        section: "Startup",
+        name: "When Litura Opens",
+        note: "Tabs from last time load when you select them.",
+        options: &[("Restore Tabs", Choice::Restore(true)), ("Open a New Tab", Choice::Restore(false))],
+    },
     Row {
         section: "Search",
         name: "Search Engine",
@@ -114,6 +131,12 @@ pub const ROWS: [Row; 4] = [
             ("Never", Choice::UnloadAfter(None)),
         ],
     },
+    Row {
+        section: "Passwords",
+        name: "Offer to Save Passwords",
+        note: "Asks after you sign in to a site. Saved passwords stay available when this is off.",
+        options: &[("On", Choice::SavePasswords(true)), ("Off", Choice::SavePasswords(false))],
+    },
 ];
 
 thread_local! {
@@ -136,6 +159,8 @@ impl Settings {
             Choice::Suggest(suggest) => self.suggest = suggest,
             Choice::UnloadAfter(minutes) => self.unload_after = minutes,
             Choice::Appearance(appearance) => self.appearance = appearance,
+            Choice::Restore(restore) => self.restore = restore,
+            Choice::SavePasswords(save) => self.save_passwords = save,
         }
         self
     }

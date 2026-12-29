@@ -3,7 +3,7 @@
 //! Chromium keeps the tab itself, so it can still go back and forward after a reload. Several pages can share a process,
 //! and only the process knows which ones. So the shell names the idle pages, and the process decides.
 
-use crate::pages;
+use crate::{pages, saving, shell};
 use cef::*;
 use std::cell::RefCell;
 
@@ -12,6 +12,8 @@ const EXIT_CODE: i32 = 87;
 /// The same as Linux reports it to the parent process.
 pub const EXIT_STATUS: i32 = EXIT_CODE << 8;
 const MESSAGE: &str = "unload";
+const SOUND: &str = "sound";
+const ZOOM: &str = "zoom";
 
 /// Runs in every frame, and returns a function that says whether unloading would lose or interrupt something.
 // shortcut: misses text typed in an embedded page from another site, which has its own process. Collect the answers of
@@ -34,6 +36,72 @@ const WATCH: &str = r"(() => {
         || typed && all(document).some(hasText)
         || navigator.userActivation.hasBeenActive && refusesToClose();
 })()";
+
+/// Tells the shell when the page starts or stops making sound, and when its zoom changes.
+// shortcut: misses sound from Web Audio and from players that are not part of the page, since CEF doesn't report sound
+// without taking it away. Ctrl+M mutes those too. Use CEF's own event if it gets one.
+const REPORT: &str = r"(tell => {
+    const players = new Set();
+    let heard = false, timer;
+    const check = () => {
+        for (const player of players) if (player.paused || player.ended || !player.isConnected) players.delete(player);
+        const now = [...players].some(player => !player.muted && player.volume > 0);
+        if (now !== heard) tell('sound', heard = now);
+        clearTimeout(timer);
+        if (players.size) timer = setTimeout(check, 1000);
+    };
+    const note = event => {
+        const player = event.composedPath()[0];
+        if (!(player instanceof HTMLMediaElement)) return;
+        players.add(player);
+        check();
+    };
+    for (const name of ['playing', 'pause', 'ended', 'volumechange']) addEventListener(name, note, true);
+    addEventListener('pagehide', () => { players.clear(); check(); });
+    if (parent !== window) return;
+    const watchZoom = () => matchMedia(`(resolution: ${devicePixelRatio}dppx)`)
+        .addEventListener('change', () => { tell('zoom', true); watchZoom(); }, {once: true});
+    watchZoom();
+})";
+
+wrap_v8_handler! {
+    struct Tell;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            _name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            _retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> i32 {
+            let Some([Some(name), Some(on)]) = arguments else { return 0 };
+            let name = CefString::from(&name.string_value());
+            let frame = v8_context_get_current_context().and_then(|context| context.frame());
+            if let (Some(frame), Some(mut message)) = (frame, process_message_create(Some(&name))) {
+                if let Some(list) = message.argument_list() {
+                    list.set_bool(0, on.bool_value());
+                }
+                frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+            }
+            1
+        }
+    }
+}
+
+/// Runs in the browser. Returns whether the message was one of these.
+pub fn page_said(browser: &Browser, frame: &Frame, message: &ProcessMessage) -> bool {
+    match CefString::from(&message.name()).to_string().as_str() {
+        SOUND => {
+            let on = message.argument_list().is_some_and(|list| list.bool(0) != 0);
+            shell::page_sound(browser, CefString::from(&frame.identifier()).to_string(), on);
+        }
+        ZOOM => shell::navigation_changed(),
+        _ => return false,
+    }
+    true
+}
 
 struct Watcher {
     context: V8Context,
@@ -116,6 +184,12 @@ wrap_render_process_handler! {
             let Some(context) = context else { return };
             let mut is_busy = None;
             context.eval(Some(&CefString::from(WATCH)), None, 0, Some(&mut is_busy), Some(&mut None));
+            let mut report = None;
+            context.eval(Some(&CefString::from(REPORT)), None, 0, Some(&mut report), Some(&mut None));
+            let tell = v8_value_create_function(Some(&"tell".into()), Some(&mut Tell::new()));
+            if let Some(report) = report {
+                report.execute_function(None, Some(&[tell]));
+            }
             if let Some(is_busy) = is_busy {
                 WATCHERS.with_borrow_mut(|watchers| watchers.push(Watcher { context: context.clone(), is_busy }));
             }
@@ -129,6 +203,21 @@ wrap_render_process_handler! {
         ) {
             let Some(context) = context else { return };
             WATCHERS.with_borrow_mut(|watchers| watchers.retain(|known| known.context.is_same(Some(context)) == 0));
+        }
+
+        /// Reports the field only, so that the shell can offer to save the password after the sign-in.
+        fn on_focused_node_changed(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            node: Option<&mut Domnode>,
+        ) {
+            if let Some(frame) = frame.filter(|frame| frame.is_main() != 0)
+                && node.is_some_and(|node| saving::is_sign_in_field(node))
+                && let Some(mut message) = process_message_create(Some(&saving::SELECTED.into()))
+            {
+                frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+            }
         }
 
         fn on_process_message_received(

@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; img-src data:">
+<title>Bookmarks</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+  main { padding-top: 0; }
+  header { position: sticky; top: 0; z-index: 2; display: flex; gap: 12px; padding: 38px 0 24px; background: var(--page); }
+  input, dialog select {
+    font: inherit; color: inherit; background-color: var(--field); border: 0; border-radius: 10px;
+    width: 100%; height: 36px; padding: 0 12px;
+  }
+  [type=search] { flex: 1; min-width: 0; border-radius: 18px; padding: 0 16px; }
+  nav { max-height: 100vh; overflow-y: auto; padding-bottom: 24px; }
+  nav button { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #folders { margin-bottom: 24px; }
+  #list { padding-bottom: 72px; }
+  .row { position: relative; gap: 4px; min-height: 52px; padding: 6px 0; }
+  .row:hover { background: var(--hover); }
+  .row .icon { margin-right: 12px; line-height: 24px; font-size: 13px; }
+  .row > svg { flex: none; width: 24px; height: 24px; margin-right: 12px; padding: 3px; fill: none; stroke: var(--quiet); stroke-width: 1.3; stroke-linejoin: round; }
+  .open { display: block; width: 100%; padding: 0; color: inherit; text-decoration: none; text-align: left; border-radius: 0; }
+  .open:hover { background: none; }
+  /* The whole row opens it. */
+  a.open::after, button.open::after { content: ""; position: absolute; inset: 0; }
+  .open:focus-visible { outline: none; }
+  .open:focus-visible::after { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 10px; }
+  .row .tool { position: relative; z-index: 1; text-decoration: none; border-radius: 10px; }
+  [hidden] { display: none !important; }
+  dialog {
+    width: min(420px, calc(100vw - 48px)); padding: 24px; border: 0; border-radius: 16px;
+    background: var(--page); color: inherit; box-shadow: 0 0 0 1px var(--line), 0 16px 48px #0006;
+  }
+  dialog::backdrop { background: #0006; }
+  label { display: block; margin-top: 16px; }
+  label span { display: block; padding-bottom: 6px; }
+  .error { margin: 16px 0 0; }
+  .error:empty { display: none; }
+  .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; }
+  .main, .main:hover { background: var(--accent); color: var(--on-accent); }
+  @media (max-width: 760px) { nav button { display: inline-block; width: auto; max-width: 100%; } #folders { margin-bottom: 0; } }
+</style>
+<svg style="display: none">
+  <symbol id="folder" viewBox="0 0 16 16"><path d="M1.5 12.5v-9h4.5l1.5 2h7v7z"/></symbol>
+  <symbol id="open" viewBox="0 0 16 16"><path d="m4.5 11.5 7-7M6 4.5h5.5V10"/></symbol>
+  <symbol id="edit" viewBox="0 0 16 16"><path d="m10.5 2.5 3 3-8 8h-3v-3z"/></symbol>
+  <symbol id="delete" viewBox="0 0 16 16"><path d="M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.6 9h6.8l.6-9"/></symbol>
+</svg>
+<nav aria-label="Bookmarks">
+  <h1>Bookmarks</h1>
+  <div id="folders"></div>
+  <button id="import">Import from File…</button>
+  <button id="export">Export to File…</button>
+</nav>
+<main>
+  <header>
+    <input type="search" aria-label="Search Bookmarks" placeholder="Search Bookmarks" autocomplete="off" spellcheck="false" autofocus>
+    <button class="action" id="new">New Folder</button>
+  </header>
+  <div id="list"><p class="note">Loading bookmarks…</p></div>
+</main>
+<div id="status" role="status"></div>
+<dialog aria-labelledby="title">
+  <form method="dialog">
+    <h2 id="title"></h2>
+    <label><span>Name</span><input name="name" maxlength="1000" autocomplete="off" spellcheck="false"></label>
+    <label id="address"><span>Address</span><input name="url" maxlength="2000" autocomplete="off" spellcheck="false"></label>
+    <label><span>Folder</span><select name="folder"></select></label>
+    <p class="error" role="alert"></p>
+    <div class="buttons"><button type="button" class="action" id="cancel">Cancel</button><button class="action main" id="save"></button></div>
+  </form>
+</dialog>
+<script src="/page.js"></script>
+<script>
+  const $ = selector => document.querySelector(selector);
+  const list = $('#list'), search = $('[type=search]'), dialog = $('dialog');
+  const fields = $('form').elements;
+  const icons = new Map();
+  // Every folder with its depth, in the order of the tree.
+  let folders = [], shown, latest, problem, focusNext, importing, first = true;
+
+  const node = ([id, title, url, children, fixed], parent, path) =>
+    ({ id, title: title || (url ?? 'Unnamed Folder'), name: title, url, fixed, parent, path, children });
+  const isLink = url => /^https?:/i.test(url);
+  const site = url => URL.parse(url)?.host.replace(/^www\./, '') || '';
+  const inside = (folder, id) => { for (; folder; folder = folder.parent) if (folder.id === id) return true; };
+  const change = (failure, ...command) => { problem = failure; send(...command); };
+
+  const read = tree => {
+    folders = [];
+    const visit = (entry, parent, depth) => {
+      const folder = { ...node(entry, parent), depth };
+      folders.push(folder);
+      folder.children = entry[3].map(child => child[3] ? visit(child, folder, depth + 1) : node(child, folder));
+      return folder;
+    };
+    // Chromium has two more fixed folders, which most people never fill.
+    tree.filter(([id, , , children]) => id === '2' || children.length).forEach(entry => visit(entry, null, 0));
+  };
+
+  const drawRow = (entry, searching) => {
+    const row = add(list, 'div', 'row');
+    row.dataset.id = entry.id;
+    const { title, url } = entry;
+    if (url === null) row.append(symbol('folder'));
+    else row.append(addIcon(row, icons.get(site(url)), site(url) || title));
+    const text = add(row, 'div', 'text');
+    // Other addresses, such as scripts, must not run in this page.
+    const open = add(text, url === null ? 'button' : isLink(url) ? 'a' : 'div', 'open');
+    add(open, 'div', 'url', title);
+    const count = entry.children?.length;
+    const where = searching && entry.parent ? `${entry.parent.title} · ` : '';
+    add(open, 'div', 'note url', where + (url ?? (count === 1 ? '1 item' : `${count} items`)));
+    if (url === null) open.onclick = () => { search.value = ''; shown = entry.id; draw(); };
+    if (url !== null && isLink(url)) {
+      open.href = open.title = url;
+      const tab = add(row, 'a', 'tool');
+      Object.assign(tab, { href: url, target: '_blank', rel: 'noopener', title: 'Open in New Tab' });
+      tab.setAttribute('aria-label', `Open ${title} in new tab`);
+      tab.append(symbol('open'));
+    }
+    if (entry.fixed) return;
+    tool(row, 'edit', 'Edit', `Edit ${title}`).onclick = () => edit(entry);
+    tool(row, 'delete', 'Delete', `Delete ${title}`).onclick = () => {
+      focusNext = row.nextElementSibling?.dataset.id ?? row.previousElementSibling?.dataset.id ?? '';
+      change(`“${title}” wasn’t deleted. Reload the page and try again.`, 'delete', entry.id);
+      const undo = document.createElement('button');
+      undo.textContent = 'Undo';
+      undo.onclick = () => {
+        say('');
+        focusNext = '';
+        change(`“${title}” didn’t come back. Reload the page to see your bookmarks.`, 'undo');
+      };
+      say(`Deleted “${title}”.`, undo);
+    };
+  };
+  const symbol = name => {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.appendChild(document.createElementNS(svg.namespaceURI, 'use')).setAttribute('href', '#' + name);
+    return svg;
+  };
+
+  const draw = () => {
+    const focused = document.activeElement.closest('nav [data-id]')?.dataset.id;
+    const folder = folders.find(({ id }) => id === shown)
+      ?? folders.find(({ children }) => children.length) ?? folders[0];
+    shown = folder.id;
+    const words = search.value.toLowerCase().split(/\s+/).filter(Boolean);
+    $('#folders').replaceChildren();
+    for (const { id, title, depth } of folders) {
+      const button = add($('#folders'), 'button', '', title);
+      button.dataset.id = id;
+      button.style.paddingLeft = 12 + 14 * Math.min(depth, 6) + 'px';
+      button.toggleAttribute('aria-current', id === shown && !words.length);
+      button.onclick = () => { search.value = ''; shown = id; draw(); scrollTo(0, 0); };
+      if (id === focused) button.focus();
+    }
+    list.replaceChildren();
+    if (words.length) {
+      const fits = ({ title, url }) => words.every(word => `${title}\n${url ?? ''}`.toLowerCase().includes(word));
+      const found = folders.flatMap(({ children }) => children).filter(fits);
+      found.forEach(entry => drawRow(entry, true));
+      if (!found.length) add(list, 'p', 'note', `No bookmarks match “${search.value.trim()}”.`);
+    } else {
+      add(list, 'h2', '', folder.title);
+      folder.children.forEach(entry => drawRow(entry));
+      const hint = folder.parent ? 'This folder is empty.' : 'Select the star in the address bar to save a page here.';
+      if (!folder.children.length) add(list, 'p', 'note', hint);
+    }
+    if (focusNext !== undefined) {
+      (list.querySelector(`[data-id="${CSS.escape(focusNext)}"] .open:not(div)`) ?? search).focus();
+      focusNext = undefined;
+    }
+  };
+  search.oninput = draw;
+
+  // Without an entry, this creates a folder.
+  const edit = entry => {
+    const isLink = entry && entry.url !== null;
+    $('#title').textContent = isLink ? 'Edit Bookmark' : entry ? 'Edit Folder' : 'New Folder';
+    $('#save').textContent = entry ? 'Save Changes' : 'Create Folder';
+    $('#address').hidden = !isLink;
+    $('.error').textContent = '';
+    fields.name.value = entry?.name ?? '';
+    fields.name.required = !isLink;
+    fields.url.value = entry?.url ?? '';
+    fields.folder.replaceChildren();
+    for (const folder of folders) {
+      if (entry && inside(folder, entry.id)) continue;
+      add(fields.folder, 'option', '', '\u2003'.repeat(folder.depth) + folder.title).value = folder.id;
+    }
+    fields.folder.value = entry?.parent.id ?? shown;
+    $('form').onsubmit = event => {
+      const name = fields.name.value.trim(), folder = fields.folder.value;
+      if (!entry) {
+        shown = folder;
+        search.value = '';
+        change('The folder wasn’t created. Reload the page and try again.', 'folder', folder, name);
+        return;
+      }
+      let url = fields.url.value.trim();
+      if (isLink && !/^[a-z][a-z0-9+.-]*:/i.test(url)) url = 'https://' + url;
+      if (isLink && (!URL.canParse(url) || new URL(url).host.includes('%'))) {
+        event.preventDefault();
+        $('.error').textContent = 'That isn’t an address. Enter one like example.com.';
+        fields.url.focus();
+        return;
+      }
+      focusNext = entry.id;
+      change('The changes weren’t saved. Reload the page and try again.', 'edit', entry.id, folder, name, isLink ? url : '');
+    };
+    dialog.showModal();
+    fields.name.select();
+  };
+  $('#cancel').onclick = () => dialog.close();
+  $('#new').onclick = () => edit();
+  $('#import').onclick = () => {
+    importing = true;
+    change('The import didn’t start. Reload the page and try again.', 'import');
+  };
+  $('#export').onclick = () => change('The export didn’t start. Reload the page and try again.', 'export');
+
+  window.icons = found => {
+    for (const [name, png] of found) icons.set(name, png);
+    if (folders.length) draw();
+  };
+  window.show = tree => {
+    problem = '';
+    const now = JSON.stringify(tree);
+    // Drawing the same list again could swallow the click that brought the focus here.
+    if (now !== latest) {
+      latest = now;
+      read(tree);
+      draw();
+    }
+    document.body.className = 'ready';
+    if (first) search.focus();
+    first = false;
+  };
+  window.failed = () => {
+    if (folders.length) say(problem || 'Your bookmarks didn’t load. Reload the page to try again.');
+    else {
+      list.replaceChildren();
+      add(list, 'p', 'note', 'Your bookmarks didn’t load.');
+      add(list, 'button', 'action', 'Try Again').onclick = () => send('list');
+    }
+    problem = '';
+    document.body.className = 'ready';
+  };
+  // An import ends, and extensions change bookmarks, while the focus is elsewhere.
+  addEventListener('focus', () => {
+    send('list');
+    // The file dialog closes before a large import is done.
+    if (importing) setTimeout(() => send('list'), 2000);
+    importing = false;
+  });
+  setTimeout(() => { document.body.className = 'ready'; }, 500);
+</script>

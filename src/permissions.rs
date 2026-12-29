@@ -1,6 +1,6 @@
 //! What pages may only do after the user allows it. Chromium remembers the answers, and litura://permissions shows them.
 
-use crate::{address, shell};
+use crate::{questions, saving::Offer, shell};
 use cef::{
     sys::{cef_media_access_permission_types_t as media, cef_permission_request_types_t as prompt},
     *,
@@ -37,6 +37,7 @@ const PROMPTS: [(prompt, &str); 14] = [
 enum Callback {
     Media(MediaAccessCallback, u32),
     Prompt(PermissionPromptCallback, u64),
+    Save(Offer),
 }
 
 #[derive(Clone)]
@@ -45,11 +46,31 @@ pub struct Request {
     pub browser: i32,
     pub site: String,
     pub wish: String,
+    /// For no and yes.
+    pub labels: [&'static str; 2],
     origin: String,
     callback: Callback,
 }
 
 impl Request {
+    pub fn save(browser: i32, offer: Offer) -> Self {
+        let origin = offer.origin().to_owned();
+        Self {
+            id: REQUESTS.fetch_add(1, Ordering::Relaxed),
+            browser,
+            site: questions::site(&origin),
+            wish: offer.wish(),
+            labels: ["Never for This Site", if offer.update { "Update" } else { "Save" }],
+            origin,
+            callback: Callback::Save(offer),
+        }
+    }
+
+    /// Whether it outlives the page that it came from.
+    pub fn survives(&self) -> bool {
+        matches!(&self.callback, Callback::Save(offer) if offer.is_fresh())
+    }
+
     pub fn is_same(&self, other: &Self) -> bool {
         self.id == other.id
     }
@@ -72,6 +93,7 @@ impl Request {
                 Some(false) => PermissionRequestResult::DENY,
                 None => PermissionRequestResult::DISMISS,
             }),
+            Callback::Save(offer) => offer.answer(allow),
         }
     }
 }
@@ -121,21 +143,12 @@ fn prompt_wish(wanted: u32) -> Option<String> {
     (wanted & !known == 0 && !wishes.is_empty()).then(|| wishes.join(" and "))
 }
 
-/// The end of a host says who owns it, so a long one loses its start.
-fn site(origin: &str) -> String {
-    const LONGEST: usize = 38;
-    let host = address::host(origin);
-    match host.char_indices().rev().nth(LONGEST - 1) {
-        Some((start, _)) if start > 0 => format!("…{}", &host[start..]),
-        _ => host.into(),
-    }
-}
-
 fn ask(browser: Option<&mut Browser>, origin: Option<&CefString>, wish: &str, callback: Callback) -> i32 {
     let (Some(browser), Some(origin)) = (browser, origin.map(CefString::to_string)) else { return 0 };
     let wish = format!("Wants to {wish}");
     let id = REQUESTS.fetch_add(1, Ordering::Relaxed);
-    shell::ask(Request { id, browser: browser.identifier(), site: site(&origin), wish, origin, callback }) as _
+    let (browser, site, labels) = (browser.identifier(), questions::site(&origin), ["Block", "Allow"]);
+    shell::ask(Request { id, browser, site, wish, labels, origin, callback }) as _
 }
 
 wrap_permission_handler! {
@@ -202,12 +215,5 @@ mod tests {
         assert_eq!(prompt_wish(camera).as_deref(), Some("use your camera"));
         assert_eq!(prompt_wish(camera | storage), None);
         assert_eq!(prompt_wish(0), None);
-    }
-
-    #[test]
-    fn long_sites_keep_their_end() {
-        assert_eq!(site("https://claude.ai/"), "claude.ai");
-        let long = site(&format!("https://accounts.google.com.{}.evil.example/", "a".repeat(60)));
-        assert!(long.starts_with('…') && long.ends_with(".evil.example"));
     }
 }

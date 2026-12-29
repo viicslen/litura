@@ -356,7 +356,7 @@ pub fn render(shell: &Shell, ui: &Ui, theme: Theme) {
     }
     let line = !shell.bare as i32;
     // The sheet has its own line, except between the top bar and the page.
-    let side = if settings::current().raised && !is_tiled { 0 } else { line };
+    let side = if shell.has_sheet() && !is_tiled { 0 } else { line };
     for tab in &shell.tabs {
         let is_shown = shown.iter().any(|other| other.id == tab.id);
         tab.tile.frame.set_insets(Some(&Insets { top: line, left: side, bottom: side, right: side }));
@@ -384,7 +384,7 @@ pub fn place(shell: &Shell, ui: &Ui, theme: Theme, window: &Rect) {
     let tiles = shell.shown_tabs();
     let away = Rect { x: -1, y: 0, width: 1, height: 1 };
     // The sheet has its own corners.
-    let rounded = !shell.bare && (tiles.len() > 1 || !settings::current().raised);
+    let rounded = !shell.bare && (tiles.len() > 1 || !shell.has_sheet());
     for (index, corners) in ui.tiles.corners.iter().enumerate() {
         let frame = tiles.get(index).map(|tab| &tab.tile.frame);
         corners.place(frame.unwrap_or(&ui.pages), window, frame.is_some() && rounded, window.width);

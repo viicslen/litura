@@ -34,7 +34,7 @@ Pages from your history come first, then searches from Google, DuckDuckGo, Brave
 </table>
 
 - **Web apps in a side panel.** Claude, ChatGPT, Gemini and NixOS package search are there from the start, and you can add any site. The panel sits beside the page or floats over it.
-- **Extensions.** Chrome extensions run, including ad blockers such as uBlock Origin Lite. The puzzle button in the top bar opens their popups.
+- **Extensions.** Chrome extensions run, including ad blockers such as uBlock Origin Lite. The puzzle button in the top bar opens their popups. You can pin the ones you use most beside it.
 - **Bookmarks.** The star saves a page, and suggestions show it first. You can import bookmarks from another browser.
 - **Passwords.** Litura offers to save them after you sign in, and fills one in when you pick the account.
 - **Private windows.** Litura forgets what you do in one. The data stays in memory until you close it, and only downloaded files remain.

@@ -21,7 +21,7 @@ pub const LARGEST: Size = Size { width: 800, height: 600 };
 const START_MS: i64 = 1500;
 const VK_ESCAPE: i32 = 0x1B;
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Extension {
     pub id: String,
     pub name: String,
@@ -72,14 +72,14 @@ fn is_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|letter| matches!(letter, b'a'..=b'p'))
 }
 
-/// Those that are turned on.
-pub fn list(then: impl FnOnce(Vec<Extension>) + 'static) {
+/// Those that are turned on, or nothing if Chromium didn't answer.
+pub fn list(then: impl FnOnce(Option<Vec<Extension>>) + 'static) {
     let script = "JSON.stringify((await chrome.developerPrivate.getExtensionsInfo())
         .filter(({state, type}) => state === 'ENABLED' && type === 'EXTENSION')
         .map(({id, name, iconUrl}) => ({id, name, icon: iconUrl.split('data:image/png;base64,')[1] ?? ''}))
         .sort((a, b) => a.name.localeCompare(b.name)))";
     internal::ask("chrome://extensions/", script.into(), |answer| {
-        then(answer.map(|json| read_list(&json)).unwrap_or_default());
+        then(answer.ok().map(|json| read_list(&json)));
     });
 }
 

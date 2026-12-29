@@ -143,6 +143,8 @@ enum Action {
     ToggleExtensions,
     CheckExtensions,
     OpenExtension(usize),
+    OpenPinnedExtension(usize),
+    PinExtension(usize),
     CheckPopup,
     ClosePopup,
     ToggleBookmark,
@@ -529,7 +531,9 @@ struct DownloadRow {
 struct ExtensionRow {
     name: LabelButton,
     badge: LabelButton,
+    pin: LabelButton,
     pill: Rc<Pill>,
+    pin_pill: Rc<Pill>,
 }
 
 /// Floats over the page and opens downwards.
@@ -634,7 +638,9 @@ struct Ui {
     extensions_pill: Rc<Pill>,
     extension_rows: Vec<ExtensionRow>,
     all_extensions: LabelButton,
+    extension_list: Panel,
     extension_card: Card,
+    pinned_extensions: Vec<(LabelButton, Rc<Pill>)>,
     popup_pages: Panel,
     popup_card: Card,
     /// The one page that can show what `address::needs_chrome`. It stays when its tab closes.
@@ -700,7 +706,11 @@ struct Shell {
     extensions: Vec<Extension>,
     show_extensions: bool,
     extensions_open: Motion,
+    /// In the top bar. Name and icon are saved too, because asking Chromium for them loads a page that takes the focus.
+    pinned_extensions: Vec<Extension>,
     popup: Option<Page>,
+    /// The extension of the last popup.
+    popup_of: String,
     popup_size: Size,
     popup_open: Motion,
     /// What the settings page last got.
@@ -939,24 +949,56 @@ impl Shell {
 
     fn load_layout(&mut self) {
         let names = fs::read_to_string(self.data_dir.join("pinned")).unwrap_or_else(|_| "panel".into());
-        self.pinned = Pinned { tabs: names.contains("tabs"), panel: names.contains("panel") };
+        let has = |name: &str| names.lines().any(|line| line == name);
+        self.pinned = Pinned { tabs: has("tabs"), panel: has("panel") };
         let width = self.pinned.tabs as u8 as f32;
         self.sidebar_width = Motion { value: width, target: width };
         let widths = names.lines().find_map(|line| line.strip_prefix("widths "));
         let mut widths = widths.unwrap_or_default().split(' ').map(|width| width.parse().ok());
         self.widths = DEFAULT_WIDTHS.map(|default| widths.next().flatten().unwrap_or(default));
-        self.rail_hidden = names.contains("no rail");
+        self.rail_hidden = has("no rail");
         let shown = !self.rail_hidden as u8 as f32;
         self.rail_slide = Motion { value: shown, target: shown };
+        // Private windows copy this file, but have no extensions.
+        let extensions = names.lines().filter(|_| !private::is_on()).filter_map(|line| {
+            let (id, name) = line.strip_prefix("extension ")?.split_once(' ')?;
+            let icon = fs::read(self.icon_file(id)).unwrap_or_default();
+            Some(Extension { id: id.into(), name: name.into(), icon, badge: String::new() })
+        });
+        self.pinned_extensions = extensions.collect();
     }
 
     fn save_layout(&self) {
         let names = [(self.pinned.tabs, "tabs\n"), (self.pinned.panel, "panel\n"), (self.rail_hidden, "no rail\n")];
         let mut names: String = names.iter().filter(|(set, _)| *set).map(|(_, name)| *name).collect();
         names += &format!("widths {} {}\n", self.widths[0], self.widths[1]);
+        for Extension { id, name, .. } in &self.pinned_extensions {
+            names += &format!("extension {id} {}\n", name.replace(char::is_control, " "));
+        }
         if let Err(error) = fs::write(self.data_dir.join("pinned"), names) {
             eprintln!("Could not save the layout: {error}");
         }
+    }
+
+    /// The pinned button that the last popup belongs to.
+    fn popup_button(&self) -> Option<usize> {
+        self.pinned_extensions.iter().position(|extension| extension.id == self.popup_of)
+    }
+
+    fn set_extensions(&mut self, mut found: Vec<Extension>) {
+        for new in &mut found {
+            if let Some(known) = self.extensions.iter().find(|known| known.id == new.id) {
+                new.badge = known.badge.clone();
+            }
+        }
+        let known = |id: &str| found.iter().find(|new| new.id == id);
+        let pinned: Vec<Extension> = self.pinned_extensions.iter().filter_map(|old| known(&old.id).cloned()).collect();
+        if pinned != self.pinned_extensions {
+            pinned.iter().for_each(|extension| self.save_icon(&extension.id, &extension.icon));
+            self.pinned_extensions = pinned;
+            self.save_layout();
+        }
+        self.extensions = found;
     }
 
     fn save_apps(&self) {
@@ -976,11 +1018,11 @@ impl Shell {
         self.data_dir.join("icons").join(format!("{}.png", address::host(url)))
     }
 
-    fn save_icon(&self, url: &str, icon: &Icon) {
+    fn save_icon(&self, url: &str, png: &[u8]) {
         let file = self.icon_file(url);
-        let saved = fs::create_dir_all(self.data_dir.join("icons")).and_then(|()| fs::write(file, &icon.png));
+        let saved = fs::create_dir_all(self.data_dir.join("icons")).and_then(|()| fs::write(file, png));
         if let Err(error) = saved {
-            eprintln!("Could not save an app icon: {error}");
+            eprintln!("Could not save an icon: {error}");
         }
     }
 }
@@ -1688,7 +1730,7 @@ pub fn page_icon(browser: &Browser, png: Vec<u8>) {
         };
         let same_site = shell.apps.iter_mut().filter(|app| address::host(&app.app.url) == site);
         if same_site.map(|app| app.icon = Some(icon.clone())).count() > 0 {
-            shell.save_icon(&site, &icon);
+            shell.save_icon(&site, &icon.png);
         }
     });
     render();
@@ -1804,7 +1846,7 @@ fn add_app() {
         return;
     }
     if let Some(icon) = &page.icon {
-        shell.save_icon(&page.url, icon);
+        shell.save_icon(&page.url, &icon.png);
     }
     add_app_button(App { url: page.url.clone(), name: page.name().into() });
     SHELL.with_borrow(Shell::save_apps);
@@ -2001,7 +2043,8 @@ fn toggle_history() {
 }
 
 fn toggle_extensions() {
-    if close_popup_now() {
+    let is_pinned = SHELL.with_borrow(|shell| shell.popup_button().is_some());
+    if close_popup_now() && !is_pinned {
         focus_page();
         return;
     }
@@ -2017,13 +2060,11 @@ fn toggle_extensions() {
     focus_extensions();
     extensions::list(|found| {
         let first_look = update(|shell| {
-            let badge =
-                |id: &str| shell.extensions.iter().find(|known| known.id == id).map(|known| known.badge.clone());
-            let found = found.into_iter().map(|new| Extension { badge: badge(&new.id).unwrap_or_default(), ..new });
-            let found: Vec<Extension> = found.collect();
-            let first_look = shell.extensions.is_empty() && !found.is_empty();
+            let first_look = shell.extensions.is_empty() && found.as_ref().is_some_and(|found| !found.is_empty());
             shell.show_extensions |= first_look;
-            shell.extensions = found;
+            if let Some(found) = found {
+                shell.set_extensions(found);
+            }
             first_look
         });
         let Some((shell, _)) = snapshot() else { return };
@@ -2036,6 +2077,36 @@ fn toggle_extensions() {
         }
         ask_badges(&shell);
     });
+}
+
+/// After a change on the Extensions page, which can turn off or remove a pinned one.
+fn check_pinned_extensions() {
+    if SHELL.with_borrow(|shell| shell.pinned_extensions.is_empty()) {
+        return;
+    }
+    extensions::list(|found| {
+        if let Some(found) = found {
+            update(|shell| shell.set_extensions(found));
+            render();
+        }
+    });
+}
+
+fn pin_extension(index: usize) {
+    update(|shell| {
+        let Some(extension) = shell.extensions.get(index).cloned() else { return };
+        let pinned = shell.pinned_extensions.len();
+        shell.pinned_extensions.retain(|other| other.id != extension.id);
+        if shell.pinned_extensions.len() == pinned {
+            shell.save_icon(&extension.id, &extension.icon);
+            shell.pinned_extensions.push(extension);
+        } else {
+            let _ = fs::remove_file(shell.icon_file(&extension.id));
+        }
+        shell.save_layout();
+    });
+    render();
+    focus_extensions();
 }
 
 fn target(shell: &Shell) -> extensions::Target {
@@ -2057,30 +2128,42 @@ fn ask_badges(shell: &Shell) {
     }
 }
 
-/// The list closes once the focus leaves it.
+/// The list closes once the focus leaves it. A focused button would get an outline, so the list itself has it at first.
 fn focus_extensions() {
     if let Some((_, ui)) = snapshot().filter(|(shell, _)| shell.show_extensions) {
+        // While the list counts as focused, only a change brings back the keys that a hidden page took.
         ui.extension_rows[0].name.request_focus();
+        ui.extension_list.request_focus();
     }
 }
 
 fn check_extensions() {
     let Some((_, ui)) = snapshot().filter(|(shell, _)| shell.show_extensions) else { return };
-    let mut buttons = ui.extension_rows.iter().map(|row| &row.name).chain([&ui.all_extensions]);
-    if !buttons.any(|button| button.has_focus() != 0) {
+    let mut buttons = ui.extension_rows.iter().flat_map(|row| [&row.name, &row.pin]).chain([&ui.all_extensions]);
+    if ui.extension_list.has_focus() == 0 && !buttons.any(|button| button.has_focus() != 0) {
         update(|shell| shell.show_extensions = false);
         render();
     }
 }
 
-fn open_extension(index: usize) {
+fn open_pinned_extension(index: usize) {
+    let Some(extension) = SHELL.with_borrow(|shell| shell.pinned_extensions.get(index).cloned()) else { return };
+    let is_open = SHELL.with_borrow(|shell| shell.popup_of == extension.id);
+    if close_popup_now() && is_open {
+        focus_page();
+    } else {
+        open_extension(&extension);
+    }
+}
+
+fn open_extension(extension: &Extension) {
     let Some((shell, ui)) = snapshot() else { return };
-    let Some(extension) = shell.extensions.get(index) else { return };
     close_popup_now();
     let Some(view) = extensions::create_popup(&extension.id, target(&shell)) else { return };
     update(|shell| {
         shell.show_extensions = false;
         shell.popup = Some(Page::new(view.clone(), String::new()));
+        shell.popup_of = extension.id.clone();
         shell.popup_size = Size { width: CARD_WIDTH, height: CARD_WIDTH };
     });
     render();
@@ -2230,6 +2313,9 @@ pub fn run_command(browser: &Browser, command: Command) {
             }
             let browser = browser.clone();
             internal::ask(script.page, script.code, move |answer| {
+                if page == pages::Page::Extensions {
+                    check_pinned_extensions();
+                }
                 // JSON is valid JavaScript.
                 let script = match answer {
                     Ok(json) => format!("window.show?.({json})"),
@@ -2640,7 +2726,13 @@ fn run(action: Action) {
         Action::CloseDownloads => close_downloads(),
         Action::ToggleExtensions => toggle_extensions(),
         Action::CheckExtensions => check_extensions(),
-        Action::OpenExtension(index) => open_extension(index),
+        Action::OpenExtension(index) => {
+            if let Some(extension) = SHELL.with_borrow(|shell| shell.extensions.get(index).cloned()) {
+                open_extension(&extension);
+            }
+        }
+        Action::OpenPinnedExtension(index) => open_pinned_extension(index),
+        Action::PinExtension(index) => pin_extension(index),
         Action::CheckPopup => {
             let left = SHELL.with_borrow(|shell| {
                 let open = shell.popup.as_ref().filter(|_| shell.popup_open.target > 0.0);
@@ -3073,13 +3165,31 @@ fn render() {
         row.remove.set_accessible_name(Some(&remove));
         row.remove.set_tooltip_text(Some(&remove));
     }
-    ui.extensions_pill.choose(shell.show_extensions || shell.popup_open.target > 0.0);
+    let popup_button = shell.popup_button();
+    let popup_open = shell.popup_open.target > 0.0;
+    ui.extensions_pill.choose(shell.show_extensions || popup_open && popup_button.is_none());
+    let extension_icon =
+        |png: &[u8]| Icon::new(png).map(|icon| icon.image).or_else(|| paint::glyph(paint::PUZZLE, theme.foreground));
+    for (index, (button, pill)) in ui.pinned_extensions.iter().enumerate() {
+        let extension = shell.pinned_extensions.get(index);
+        pill.view.set_visible(extension.is_some() as _);
+        pill.choose(popup_open && popup_button == Some(index));
+        let Some(Extension { name, icon, .. }) = extension else { continue };
+        button.set_image(ButtonState::NORMAL, extension_icon(icon).as_mut());
+        let name = CefString::from(name.as_str());
+        button.set_accessible_name(Some(&name));
+        button.set_tooltip_text(Some(&name));
+    }
     for (index, row) in ui.extension_rows.iter().enumerate() {
         let extension = shell.extensions.get(index);
         row.pill.view.set_visible(extension.is_some() as _);
-        let Some(Extension { name, icon, badge, .. }) = extension else { continue };
-        let icon = Icon::new(icon).map(|icon| icon.image).or_else(|| paint::glyph(paint::PUZZLE, theme.foreground));
-        row.name.set_image(ButtonState::NORMAL, icon.clone().as_mut());
+        let Some(Extension { id, name, icon, badge }) = extension else { continue };
+        let is_pinned = shell.pinned_extensions.iter().any(|pinned| pinned.id == *id);
+        let pin_name = CefString::from(if is_pinned { "Unpin from Top Bar" } else { "Pin to Top Bar" });
+        row.pin_pill.choose(is_pinned);
+        row.pin.set_accessible_name(Some(&pin_name));
+        row.pin.set_tooltip_text(Some(&pin_name));
+        row.name.set_image(ButtonState::NORMAL, extension_icon(icon).as_mut());
         set_label(&row.name, name);
         set_label(&row.badge, badge);
         row.badge.set_enabled_text_colors(fade(theme.foreground, 0.7));
@@ -3259,6 +3369,9 @@ fn place(shell: &Shell, ui: &Ui) {
     let height = (shell.extensions.len().min(EXTENSIONS) as i32 + 1) * ROW_HEIGHT + GAP;
     let list = Rect { x: right - CARD_WIDTH, y, width: CARD_WIDTH, height };
     ui.extension_card.place(theme, list, shell.extensions_open);
+    let button = shell.popup_button().and_then(|index| ui.pinned_extensions.get(index));
+    let button = button.map_or(&ui.extensions_pill, |(_, pill)| pill).view.bounds_in_screen();
+    let right = button.x - window.x + button.width;
     let width = (shell.popup_size.width + 2 * GAP).min(right - GAP);
     let height = (shell.popup_size.height + 2 * GAP).min(window.height - y - GAP);
     ui.popup_card.place(theme, Rect { x: right - width, y, width, height }, shell.popup_open);
@@ -3411,11 +3524,14 @@ fn extension_row(index: usize) -> ExtensionRow {
     let name = card_label(action, Insets { left: GAP + 8, ..Default::default() });
     name.set_focusable(1);
     name.set_minimum_size(Some(&Size { width: 1, height: ROW_HEIGHT }));
-    let badge = card_label(action, Insets { left: 12, right: GAP + 8, ..Default::default() });
+    let badge = card_label(action, Insets { left: 12, right: GAP, ..Default::default() });
+    let pin = button_with_name("Pin to Top Bar", Action::PinExtension(index));
+    let pin_pill = Pill::around(&pin, (4, 6));
     let content = panel(None);
-    stack(&content, true, Insets::default(), 0, &[(View::from(&name), 1), (View::from(&badge), 0)]);
-    let pill = Rc::new(Pill::new(panel(None), View::from(&content), &[&name, &badge], (GAP / 2, 1), RADIUS));
-    ExtensionRow { name, badge, pill }
+    let parts = [(View::from(&name), 1), (View::from(&badge), 0), (View::from(&pin_pill.view), 0)];
+    stack(&content, true, Insets { right: GAP, ..Default::default() }, 0, &parts);
+    let pill = Rc::new(Pill::new(panel(None), View::from(&content), &[&name, &badge, &pin], (GAP / 2, 1), RADIUS));
+    ExtensionRow { name, badge, pin, pill, pin_pill }
 }
 
 /// Later overlays lie on top. Hiding one and showing it again would also move it to the top.
@@ -3457,30 +3573,35 @@ fn build(window: &Window) -> Ui {
     private_label.set_visible(private::is_on() as _);
     let extensions = button_with_name("Extensions", Action::ToggleExtensions);
     let extensions_pill = Pill::around(&extensions, (0, 0));
+    let pinned_extensions: Vec<(LabelButton, Rc<Pill>)> = (0..EXTENSIONS)
+        .map(|index| {
+            let button = button("", "", Action::OpenPinnedExtension(index));
+            let pill = Pill::around(&button, (0, 0));
+            (button, pill)
+        })
+        .collect();
     let downloads = button_with_name("Downloads", Action::ToggleDownloads);
     let downloads_pill = Pill::around(&downloads, (0, 0));
     let settings = button_with_name("Settings", Action::OpenPage(pages::Page::Settings));
     let settings_pill = Pill::around(&settings, (0, 0));
     let toggle_rail_room = panel(Some(BUTTON_SIZE));
     let toolbar = panel(None);
-    stack(
-        &toolbar,
-        true,
-        Insets { left: 0, right: 0, ..even.clone() },
-        GAP,
-        &[
-            (View::from(&back_pill.view), 0),
-            (View::from(&forward_pill.view), 0),
-            (View::from(&reload_pill.view), 0),
-            (View::from(&address_pill.view), 1),
-            (View::from(&zoom_pill.view), 0),
-            (View::from(&private_label), 0),
-            (View::from(&extensions_pill.view), 0),
-            (View::from(&settings_pill.view), 0),
-            (View::from(&downloads_pill.view), 0),
-            (View::from(&toggle_rail_room), 0),
-        ],
-    );
+    let mut tools = vec![
+        (View::from(&back_pill.view), 0),
+        (View::from(&forward_pill.view), 0),
+        (View::from(&reload_pill.view), 0),
+        (View::from(&address_pill.view), 1),
+        (View::from(&zoom_pill.view), 0),
+        (View::from(&private_label), 0),
+    ];
+    tools.extend(pinned_extensions.iter().map(|(_, pill)| (View::from(&pill.view), 0)));
+    tools.extend([
+        (View::from(&extensions_pill.view), 0),
+        (View::from(&settings_pill.view), 0),
+        (View::from(&downloads_pill.view), 0),
+        (View::from(&toggle_rail_room), 0),
+    ]);
+    stack(&toolbar, true, Insets { left: 0, right: 0, ..even.clone() }, GAP, &tools);
     let pages = panel(None);
     pages.set_to_fill_layout();
     let private_note = panel(None);
@@ -3683,9 +3804,11 @@ fn build(window: &Window) -> Ui {
     let all_extensions_pill =
         Rc::new(Pill::new(panel(None), View::from(&all_extensions), &[&all_extensions], (GAP / 2, 1), RADIUS));
     rows.push((View::from(&all_extensions_pill.view), 0));
-    let stacked_rows = panel(None);
-    stack(&stacked_rows, false, Insets { top: GAP / 2, bottom: GAP / 2, ..none() }, 0, &rows);
-    let extension_card = Card::new(window, &stacked_rows, true);
+    let extension_list =
+        panel_create(Some(&mut ExtensionList::new())).expect("CEF could not create the extension list");
+    extension_list.set_focusable(1);
+    stack(&extension_list, false, Insets { top: GAP / 2, bottom: GAP / 2, ..none() }, 0, &rows);
+    let extension_card = Card::new(window, &extension_list, true);
 
     let popup_pages = panel(None);
     popup_pages.set_to_fill_layout();
@@ -3718,7 +3841,8 @@ fn build(window: &Window) -> Ui {
     ];
     pills.extend(question.pills().into_iter().chain(find.pills()));
     pills.extend(suggestion_rows.iter().map(|row| row.pill.clone()));
-    pills.extend(extension_rows.iter().map(|row| row.pill.clone()));
+    pills.extend(extension_rows.iter().flat_map(|row| [row.pill.clone(), row.pin_pill.clone()]));
+    pills.extend(pinned_extensions.iter().map(|(_, pill)| pill.clone()));
     pills.extend(download_rows.iter().flat_map(|row| [row.pill.clone(), row.remove_pill.clone()]));
     let mut glyphs = vec![
         (new_tab.clone(), paint::PLUS),
@@ -3737,6 +3861,7 @@ fn build(window: &Window) -> Ui {
         (dismiss, paint::CLOSE),
     ];
     glyphs.extend(find.glyphs());
+    glyphs.extend(extension_rows.iter().map(|row| (row.pin.clone(), paint::PIN)));
     glyphs.extend(download_rows.iter().map(|row| (row.remove.clone(), paint::CLOSE)));
 
     // CEF only accepts this kind of page before all others.
@@ -3769,7 +3894,9 @@ fn build(window: &Window) -> Ui {
         extensions_pill,
         extension_rows,
         all_extensions,
+        extension_list,
         extension_card,
+        pinned_extensions,
         popup_pages,
         popup_card,
         star,
@@ -3884,6 +4011,18 @@ wrap_panel_delegate! {
 }
 
 wrap_panel_delegate! {
+    struct ExtensionList {}
+
+    impl ViewDelegate {
+        fn on_blur(&self, _view: Option<&mut View>) {
+            later(Action::CheckExtensions, FOCUS_MS);
+        }
+    }
+
+    impl PanelDelegate {}
+}
+
+wrap_panel_delegate! {
     struct Sidebar {}
 
     impl ViewDelegate {
@@ -3902,7 +4041,8 @@ wrap_button_delegate! {
 
     impl ViewDelegate {
         fn on_blur(&self, _view: Option<&mut View>) {
-            if matches!(self.action, Action::OpenExtension(_) | Action::OpenPage(pages::Page::Extensions)) {
+            let in_list = Action::OpenPage(pages::Page::Extensions);
+            if matches!(self.action, Action::OpenExtension(_) | Action::PinExtension(_)) || self.action == in_list {
                 later(Action::CheckExtensions, FOCUS_MS);
             }
         }
@@ -4104,5 +4244,38 @@ wrap_window_delegate! {
             std::mem::forget(name);
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_extensions_are_kept() {
+        let data_dir = std::env::temp_dir().join(format!("litura-layout-{}", std::process::id()));
+        fs::create_dir_all(&data_dir).unwrap();
+        let extension = |id: &str, name: &str| Extension {
+            id: id.into(),
+            name: name.into(),
+            icon: vec![1, 2],
+            badge: String::new(),
+        };
+        let load = || {
+            let mut shell = Shell { data_dir: data_dir.clone(), ..Shell::default() };
+            shell.load_layout();
+            shell
+        };
+        let mut shell = Shell { data_dir: data_dir.clone(), widths: DEFAULT_WIDTHS, ..Shell::default() };
+        // Names that are also words of the file.
+        shell.pinned_extensions = vec![extension("a", "tabs panel"), extension("b", "no rail\ntabs")];
+        shell.set_extensions(vec![extension("b", "New Name"), extension("a", "tabs panel")]);
+
+        let mut loaded = load();
+        assert_eq!(loaded.pinned_extensions, [extension("a", "tabs panel"), extension("b", "New Name")]);
+        assert!(!loaded.pinned.tabs && !loaded.pinned.panel && !loaded.rail_hidden);
+        loaded.set_extensions(vec![extension("b", "New Name")]);
+        assert_eq!(load().pinned_extensions, [extension("b", "New Name")]);
+        fs::remove_dir_all(data_dir).unwrap();
     }
 }

@@ -960,6 +960,12 @@ impl Shell {
         settings::current().hide_bar && !self.bare
     }
 
+    /// Whether the page lies on a raised sheet. A page alone below a hidden top bar has nothing to share one with, and
+    /// gets its own round corners instead.
+    fn has_sheet(&self) -> bool {
+        settings::current().raised && !self.bare && (!self.hides_bar() || self.shown_tabs().len() > 1)
+    }
+
     /// Whether the top bar is in use, wherever the pointer is.
     fn holds_bar(&self, ui: &Ui) -> bool {
         let drags_pin = matches!(self.pressed.or(self.dragged_item()), Some(Item::Pin(_)));
@@ -1914,14 +1920,12 @@ fn arrange(ui: &Ui, bare: bool) {
     if let Some(layout) = layout {
         layout.set_flex_for_view(Some(&mut View::from(&ui.main)), 1);
     }
-    let even = |inset: i32| Insets { top: inset, left: inset, bottom: inset, right: inset };
-    let (line, sheet_line) = (!bare as i32, raised as i32);
-    ui.panel_frame.set_insets(Some(&even(line)));
-    ui.main.set_insets(Some(&even(sheet_line)));
+    let line = !bare as i32;
+    ui.panel_frame.set_insets(Some(&Insets { top: line, left: line, bottom: line, right: line }));
     // The line above must not push the buttons out of line with those beside the sheet.
     let hides = settings::current().hide_bar;
     let side = if raised || hides { GAP } else { 0 };
-    let top = if hides { 0 } else { -sheet_line };
+    let top = if hides { 0 } else { -(raised as i32) };
     ui.toolbar.set_insets(Some(&Insets { top, left: side, right: side, bottom: 0 }));
     if hides != (ui.bar_host.child_view_count() > 0) {
         let (from, to) = if hides { (&ui.main, &ui.bar_host) } else { (&ui.bar_host, &ui.main) };
@@ -3370,7 +3374,7 @@ fn theme(panel: &Panel) -> Theme {
     let foreground = color(cef_color_id_t::CEF_ColorPrimaryForeground);
     // Tinted, so that pages stand out from it.
     let frame = mix(color(cef_color_id_t::CEF_ColorPrimaryBackground), foreground, 0.06);
-    let sheet = if settings::current().raised { color(cef_color_id_t::CEF_ColorToolbar) } else { frame };
+    let sheet = if SHELL.with_borrow(Shell::has_sheet) { color(cef_color_id_t::CEF_ColorToolbar) } else { frame };
     let [frame, sheet] =
         [frame, sheet].map(|color| if private::is_on() { mix(color, 0xFF7C_4DDB, 0.25) } else { color });
     Theme {
@@ -3522,6 +3526,8 @@ fn render() {
     if let Some(cover) = ui.cover.contents_view() {
         cover.set_background_color(theme.sheet);
     }
+    let line = shell.has_sheet() as i32;
+    ui.main.set_insets(Some(&Insets { top: line, left: line, bottom: line, right: line }));
     ui.main.set_background_color(theme.card_outline);
     ui.toolbar.set_background_color(if settings::current().hide_bar { 0 } else { theme.sheet });
     ui.bar_slot.set_background_color(theme.sheet);
@@ -3859,7 +3865,7 @@ fn place(shell: &Shell, ui: &Ui) {
     ui.bar_edge.1.set_bounds(Some(if is_hidden { &bar_edge } else { &away }));
     ui.bar_card.place(theme, if shell.prompt.is_some() { prompt } else { bar }, shell.bar_open);
 
-    ui.page_corners.place(&ui.main, &window, settings::current().raised && !shell.bare, window.width);
+    ui.page_corners.place(&ui.main, &window, shell.has_sheet(), window.width);
     tiles::place(shell, ui, theme, &window);
     ui.panel_corners.place(&ui.panel_frame, &window, shell.panel_visible() && !shell.bare, rail);
 

@@ -189,21 +189,23 @@ pub struct Rounded {
     pub width: i32,
     pub height: i32,
     pub pad: (i32, i32),
-    pub radius: i32,
+    /// Of the left and the right corners.
+    pub radii: (i32, i32),
     pub fill: u32,
     pub outline: u32,
 }
 
 impl Rounded {
     pub fn image(&self) -> Option<Image> {
-        let end = self.pad.1 + self.radius + 1;
+        let end = self.pad.1 + self.radii.0.max(self.radii.1) + 1;
         image(self.width, self.height, end..self.height - end, |x, y| self.color_at(x, y))
     }
 
     fn color_at(&self, x: f32, y: f32) -> u32 {
         let half = |size: i32, pad: i32| (size as f32 / 2.0 - pad as f32).max(0.0);
         let (half_width, half_height) = (half(self.width, self.pad.0), half(self.height, self.pad.1));
-        let radius = (self.radius as f32).min(half_width).min(half_height);
+        let radius = if x < self.width as f32 / 2.0 { self.radii.0 } else { self.radii.1 };
+        let radius = (radius as f32).min(half_width).min(half_height);
         let dx = (x - self.width as f32 / 2.0).abs() - half_width + radius;
         let dy = (y - self.height as f32 / 2.0).abs() - half_height + radius;
         let distance = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
@@ -297,10 +299,13 @@ mod tests {
 
     #[test]
     fn rounds_corners_and_keeps_padding_empty() {
-        let shape = Rounded { width: 40, height: 40, pad: (4, 0), radius: 10, fill: 0xFF11_2233, outline: 0xFF44_5566 };
+        let shape =
+            Rounded { width: 40, height: 40, pad: (4, 0), radii: (10, 2), fill: 0xFF11_2233, outline: 0xFF44_5566 };
         assert_eq!(shape.color_at(20.0, 20.0), 0xFF11_2233);
         assert_eq!(shape.color_at(20.0, 0.25), 0xFF44_5566);
         assert_eq!(shape.color_at(4.5, 0.5) >> 24, 0);
+        assert_eq!(shape.color_at(34.5, 1.5), 0xFF11_2233);
+        assert_eq!(shape.color_at(5.5, 1.5) >> 24, 0);
         assert_eq!(shape.color_at(2.0, 20.0) >> 24, 0);
     }
 

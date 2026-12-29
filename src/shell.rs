@@ -51,6 +51,9 @@ const ROW_HEIGHT: i32 = BUTTON_SIZE + 4;
 const ICON_SIZE: i32 = 16;
 const GAP: i32 = 6;
 const RADIUS: i32 = 10;
+/// Between buttons that belong together, and of their corners that face each other.
+const JOINED_GAP: i32 = 2;
+const JOINED_RADIUS: i32 = 2;
 const CARD_RADIUS: i32 = 14;
 const HOVER_DELAY_MS: i64 = 150;
 /// Long enough to close the next tab without moving the pointer.
@@ -335,6 +338,8 @@ struct Pill {
     radius: i32,
     /// Text fields keep a visible background and show focus as an outline.
     is_field: bool,
+    /// Whether a button of the same group is on its left and right. Those keep a visible background too.
+    joined: Cell<(bool, bool)>,
     buttons: Vec<LabelButton>,
     glow: Cell<Motion>,
     chosen: Cell<Motion>,
@@ -347,7 +352,17 @@ impl Pill {
         view.add_child_view(Some(&mut View::from(&shape.view)));
         view.add_child_view(Some(&mut content.clone()));
         let buttons = buttons.iter().map(|button| (*button).clone()).collect();
-        Self { view, shape, pad, radius, is_field: false, buttons, glow: Cell::default(), chosen: Cell::default() }
+        Self {
+            view,
+            shape,
+            pad,
+            radius,
+            is_field: false,
+            joined: Cell::default(),
+            buttons,
+            glow: Cell::default(),
+            chosen: Cell::default(),
+        }
     }
 
     fn around(button: &LabelButton, pad: (i32, i32)) -> Rc<Self> {
@@ -375,14 +390,17 @@ impl Pill {
     fn draw(&self, theme: Theme) {
         let Size { width, height } = self.view.size();
         let (glow, chosen) = (self.glow.get().value, self.chosen.get().value);
-        let light = fade(theme.foreground, 0.08 * (glow + self.is_field as u8 as f32));
+        let (left, right) = self.joined.get();
+        let light = fade(theme.foreground, 0.08 * (glow + (self.is_field || left || right) as u8 as f32));
         let (fill, outline) = if self.is_field {
             (light, mix(light, theme.accent, chosen))
         } else {
             let fill = mix(light, mix(theme.selected, theme.foreground, 0.08 * glow), chosen);
             (fill, fill)
         };
-        self.shape.draw(Rounded { width, height, pad: self.pad, radius: self.radius, fill, outline });
+        let radius = |joined| if joined { JOINED_RADIUS } else { self.radius };
+        let radii = (radius(left), radius(right));
+        self.shape.draw(Rounded { width, height, pad: self.pad, radii, fill, outline });
     }
 }
 
@@ -579,7 +597,7 @@ impl Card {
         self.view.set_insets(Some(&Insets { bottom: shown - height, ..Default::default() }));
         self.view.layout();
         let (fill, outline) = (theme.card, theme.card_outline);
-        self.shape.draw(Rounded { width, height, pad: (0, 0), radius: CARD_RADIUS, fill, outline });
+        self.shape.draw(Rounded { width, height, pad: (0, 0), radii: (CARD_RADIUS, CARD_RADIUS), fill, outline });
     }
 }
 
@@ -653,8 +671,6 @@ struct Ui {
     all_downloads: LabelButton,
     download_card: Card,
     extensions_pill: Rc<Pill>,
-    /// The background behind the pinned extensions and the puzzle button.
-    extensions_group: Rc<Pill>,
     extension_rows: Vec<ExtensionRow>,
     all_extensions: LabelButton,
     extension_list: Panel,
@@ -3285,12 +3301,13 @@ fn render() {
         CefString::from(if badge.is_empty() { name.into() } else { format!("{name}, {badge}") }.as_str())
     };
     let pins: Vec<&Extension> = shell.shown_pins().collect();
-    ui.extensions_group.shape.view.set_visible(!pins.is_empty() as _);
+    ui.extensions_pill.joined.set((!pins.is_empty(), false));
     for (index, (button, pill)) in ui.pinned_extensions.iter().enumerate() {
         let extension = pins.get(index);
         pill.view.set_visible(extension.is_some() as _);
         let dragged = shell.dragged_item() == Some(Item::Pin(index));
         pill.choose(dragged || popup_open && popup_button == Some(index));
+        pill.joined.set((index > 0, true));
         let Some(Extension { id, name, icon, .. }) = extension else { continue };
         button.set_image(ButtonState::NORMAL, extension_icon(icon).as_mut());
         set_label(button, &badge(id).chars().take(BADGE_LENGTH).collect::<String>());
@@ -3407,7 +3424,7 @@ fn place(shell: &Shell, ui: &Ui) {
             width: shape_width,
             height,
             pad: (0, GAP / 2),
-            radius: CARD_RADIUS,
+            radii: (CARD_RADIUS, CARD_RADIUS),
             fill: theme.card,
             outline: theme.card_outline,
         });
@@ -3436,7 +3453,7 @@ fn place(shell: &Shell, ui: &Ui) {
             width: panel_width,
             height,
             pad: (0, GAP / 2),
-            radius: CARD_RADIUS,
+            radii: (CARD_RADIUS, CARD_RADIUS),
             fill: theme.card,
             outline: theme.card_outline,
         });
@@ -3701,9 +3718,7 @@ fn build(window: &Window) -> Ui {
     let extension_buttons = panel(None);
     let parts = pinned_extensions.iter().map(|(_, pill)| pill).chain([&extensions_pill]);
     let parts: Vec<_> = parts.map(|pill| (View::from(&pill.view), 0)).collect();
-    stack(&extension_buttons, true, none(), 0, &parts);
-    let extensions_group =
-        Rc::new(Pill { is_field: true, ..Pill::new(panel(None), View::from(&extension_buttons), &[], (0, 0), RADIUS) });
+    stack(&extension_buttons, true, none(), JOINED_GAP, &parts);
     let downloads = button_with_name("Downloads", Action::ToggleDownloads);
     let downloads_pill = Pill::around(&downloads, (0, 0));
     let settings = button_with_name("Settings", Action::OpenPage(pages::Page::Settings));
@@ -3717,7 +3732,7 @@ fn build(window: &Window) -> Ui {
         (View::from(&address_pill.view), 1),
         (View::from(&zoom_pill.view), 0),
         (View::from(&private_label), 0),
-        (View::from(&extensions_group.view), 0),
+        (View::from(&extension_buttons), 0),
         (View::from(&settings_pill.view), 0),
         (View::from(&downloads_pill.view), 0),
         (View::from(&toggle_rail_room), 0),
@@ -3939,7 +3954,6 @@ fn build(window: &Window) -> Ui {
     let mut pills = vec![
         star_pill.clone(),
         extensions_pill.clone(),
-        extensions_group.clone(),
         all_extensions_pill,
         new_tab_pill,
         back_pill,
@@ -4014,7 +4028,6 @@ fn build(window: &Window) -> Ui {
         all_downloads,
         download_card,
         extensions_pill,
-        extensions_group,
         extension_rows,
         all_extensions,
         extension_list,

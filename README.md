@@ -10,10 +10,7 @@ Chromium's engine, a native interface written in Rust, and only the features tha
 ![Linux x86-64](https://img.shields.io/badge/Linux-x86--64-333333?style=flat-square&logo=linux&logoColor=white)
 ![Nix flake](https://img.shields.io/badge/Nix-flake-5277c3?style=flat-square&logo=nixos&logoColor=white)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/main-dark.webp">
-  <img src="docs/main-light.webp" alt="Litura with tabs on the left, a Wikipedia article in the middle and NixOS package search in the side panel" width="100%">
-</picture>
+<img src="docs/main-dark.webp" alt="Litura with tabs on the left, a Wikipedia article in the middle and NixOS package search in the side panel" width="100%">
 
 [Features](#features) · [Pages](#its-own-pages) · [Shortcuts](#shortcuts) · [Build](#build-and-run) · [Limits](#limits)
 

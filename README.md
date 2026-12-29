@@ -197,3 +197,7 @@ The interface is made of CEF's native views, except for the tab list. That one i
 | [`packaging/`](packaging) | The Nix package, its launcher entry and the engine's address |
 
 Before you change anything, read [`AGENTS.md`](AGENTS.md). It covers the settings review and the safety rules for the pages. Run the tests with `nix develop -c cargo test`.
+
+## License
+
+[MIT](LICENSE)

@@ -1,5 +1,5 @@
 {
-  lib, stdenv, rustPlatform, callPackage, makeBinaryWrapper, pkg-config, aws-lc, sqlite, xdg-utils, gsettings-desktop-schemas,
+  lib, stdenv, rustPlatform, callPackage, makeBinaryWrapper, pkg-config, librsvg, python3, aws-lc, sqlite, xdg-utils, gsettings-desktop-schemas,
   alsa-lib, at-spi2-core, cairo, cups, dbus, expat, glib, gtk3, libdrm, libgbm, libGL, libva, libxkbcommon, nspr, nss, pango,
   systemd, vulkan-loader, wayland, libx11, libxcb, libxcomposite, libxdamage, libxext, libxfixes, libxrandr,
   engines ? callPackage ./engines.nix { },
@@ -21,7 +21,7 @@ rustPlatform.buildRustPackage {
     fileset = lib.fileset.unions [ ../Cargo.toml ../Cargo.lock ../build.rs ../src ];
   };
   cargoLock.lockFile = ../Cargo.lock;
-  nativeBuildInputs = [ makeBinaryWrapper pkg-config ];
+  nativeBuildInputs = [ makeBinaryWrapper pkg-config librsvg python3 ];
   # nixpkgs makes crates use these instead of their own copies. aws-lc is only for cef-dll-sys's downloader.
   buildInputs = [ aws-lc sqlite ];
 
@@ -39,10 +39,13 @@ rustPlatform.buildRustPackage {
   installPhase = ''
     install -D -t $out/libexec/litura target/*/release/litura
     cp -r --no-preserve=mode ${engine}/{*.so*,*.pak,*.bin,icudtl.dat,vk_swiftshader_icd.json,locales} $out/libexec/litura
+    for size in 64 128 256; do rsvg-convert -w $size ${./litura.svg} -o icon-$size.png; done
+    python3 ${./logo.py} $out/libexec/litura/resources.pak icon-{64,128,256}.png
     install -Dm644 ${./litura.desktop} $out/share/applications/litura.desktop
     install -Dm644 ${./litura.svg} $out/share/icons/hicolor/scalable/apps/litura.svg
     # Programs that the browser opens inherit these, so they name no libraries. GTK's file dialog needs the schemas.
     makeWrapper $out/libexec/litura/litura $out/bin/litura \
+      --set CHROME_DESKTOP litura.desktop \
       --suffix PATH : ${lib.makeBinPath [ xdg-utils ]} \
       --suffix XDG_DATA_DIRS : ${gtk3}/share/gsettings-schemas/${gtk3.name}:${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}
   '';

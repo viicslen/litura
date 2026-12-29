@@ -9,7 +9,7 @@ use crate::{
     bookmarks,
     downloads::{self, Download, State},
     extensions::{self, Extension},
-    handlers, history, internal,
+    handlers, history, icon, internal,
     pages::{self, Command, ListedApp},
     paint::{self, Glyph, Rounded, fade, mix},
     permissions::Request,
@@ -4663,6 +4663,7 @@ wrap_window_delegate! {
 
         fn on_window_created(&self, window: Option<&mut Window>) {
             let Some(window) = window else { return };
+            icon::set(window);
             let ui = build(window);
             update(|shell| {
                 shell.ui = Some(ui);
@@ -4754,12 +4755,7 @@ wrap_window_delegate! {
             _window: Option<&mut Window>,
             properties: Option<&mut LinuxWindowProperties>,
         ) -> i32 {
-            let Some(properties) = properties else { return 0 };
-            let name = CefString::from(env!("CARGO_PKG_NAME"));
-            // The bindings only pass on borrowed text, which a clone is. CEF frees the original.
-            properties.wayland_app_id = name.clone();
-            std::mem::forget(name);
-            1
+            icon::name_window(properties)
         }
     }
 }

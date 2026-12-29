@@ -5,6 +5,7 @@ mod downloads;
 mod extensions;
 mod handlers;
 mod history;
+mod icon;
 mod internal;
 mod menu;
 mod pages;

@@ -1,0 +1,79 @@
+name: Update Chromium
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency: update
+
+jobs:
+  # Handles new code from crates.io, so it can't write anything here.
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      patch: ${{ steps.diff.outputs.patch }}
+      blocked: ${{ steps.raise.outputs.blocked }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - id: raise
+        run: nix run .#update
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - id: diff
+        run: echo "patch=$(git diff --binary | base64 -w0)" >> "$GITHUB_OUTPUT"
+
+  pull-request:
+    needs: update
+    if: needs.update.outputs.patch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PATCH: ${{ needs.update.outputs.patch }}
+        run: |
+          base64 -d <<< "$PATCH" | git apply
+          version=$(sed -n 's/^cef = "=\(.*\)"$/\1/p' Cargo.toml)
+          engine=$(jq -r .codecs.url packaging/engines.json | cut -d/ -f8)
+          branch=update-cef-$version-$engine
+          gh auth setup-git
+          known=$(gh pr list --head "$branch" --state all --json url --jq '.[].url')
+          if [ -n "$known" ]; then
+            echo "There is a pull request already: $known"
+            exit
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -am "Raise cef to $version, engine $engine"
+          git push --force origin "$branch"
+          gh pr create --head "$branch" --title "Raise cef to $version, engine $engine" --body "The package builds, and clippy and the tests pass. Before you merge, try every page of the browser itself, as AGENTS.md asks: a new Chromium can rename the private functions they use."
+
+  # GitHub sends a mail about a failed run, and nobody reads the log of a good one.
+  blocked:
+    needs: update
+    if: needs.update.outputs.blocked
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - run: |
+          echo "::error::$BLOCKED"
+          exit 1
+        env:
+          BLOCKED: ${{ needs.update.outputs.blocked }}

@@ -1,0 +1,10 @@
+{
+  "codecs": {
+    "url": "https://github.com/Devolutions/cef-distro/releases/download/v158.0.7-6/cef-158.0.7-linux-x64.tar.xz",
+    "hash": "sha256-nnvT4Wsm7fnfScLgyFb9MjUBWYXHaKjmfMQ6eg5AXwk="
+  },
+  "official": {
+    "url": "https://cef-builds.spotifycdn.com/cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_linux64_minimal.tar.bz2",
+    "hash": "sha256-wwANHEBdCD7MhgeQihwhGh6gacIIoSneMtH99GI4EIU="
+  }
+}

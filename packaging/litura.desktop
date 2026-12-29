@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=Litura
+GenericName=Web Browser
+Comment=Browse the web
+Exec=litura %U
+Icon=litura
+Terminal=false
+StartupNotify=true
+StartupWMClass=litura
+Categories=Network;WebBrowser;
+MimeType=x-scheme-handler/http;x-scheme-handler/https;text/html;application/xhtml+xml;
+Actions=new-private-window;
+
+[Desktop Action new-private-window]
+Name=New Private Window
+Exec=litura --private

@@ -43,6 +43,7 @@ Pages from your history come first, then searches from Google, DuckDuckGo, Brave
 - **Hardware acceleration.** Pages are drawn and videos decoded on the graphics card, when its driver supports it. NVIDIA cards need `nvidia-vaapi-driver` for videos.
 - **Downloads and permission prompts** in the same style as the rest.
 - **Light and dark**, following the system or fixed.
+- **Flat or raised.** The page has its own frame, or shares one raised sheet with the top bar.
 
 ## Its own pages
 

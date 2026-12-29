@@ -53,6 +53,8 @@ pub struct Settings {
     /// Minutes until a hidden page is unloaded, or nothing to keep all pages.
     pub unload_after: Option<u64>,
     pub appearance: Appearance,
+    /// Whether the top bar and the page share one sheet that reaches the window's edges.
+    pub raised: bool,
     /// Whether the tabs come back at the next start.
     pub restore: bool,
     pub save_passwords: bool,
@@ -63,6 +65,7 @@ const DEFAULTS: Settings = Settings {
     suggest: true,
     unload_after: Some(30),
     appearance: Appearance::System,
+    raised: false,
     restore: true,
     save_passwords: true,
 };
@@ -74,6 +77,7 @@ pub enum Choice {
     Suggest(bool),
     UnloadAfter(Option<u64>),
     Appearance(Appearance),
+    Raised(bool),
     Restore(bool),
     SavePasswords(bool),
 }
@@ -86,7 +90,7 @@ pub struct Row {
 }
 
 /// Every setting as the user sees it. The file uses the same names and options, so renaming one resets it.
-pub const ROWS: [Row; 6] = [
+pub const ROWS: [Row; 7] = [
     Row {
         section: "Startup",
         name: "When Litura Opens",
@@ -119,6 +123,12 @@ pub const ROWS: [Row; 6] = [
             ("Light", Choice::Appearance(Appearance::Light)),
             ("Dark", Choice::Appearance(Appearance::Dark)),
         ],
+    },
+    Row {
+        section: "Appearance",
+        name: "Window Style",
+        note: "Raised puts the top bar and the page on one sheet. Flat frames only the page.",
+        options: &[("Flat", Choice::Raised(false)), ("Raised", Choice::Raised(true))],
     },
     Row {
         section: "Memory",
@@ -159,6 +169,7 @@ impl Settings {
             Choice::Suggest(suggest) => self.suggest = suggest,
             Choice::UnloadAfter(minutes) => self.unload_after = minutes,
             Choice::Appearance(appearance) => self.appearance = appearance,
+            Choice::Raised(raised) => self.raised = raised,
             Choice::Restore(restore) => self.restore = restore,
             Choice::SavePasswords(save) => self.save_passwords = save,
         }

@@ -58,6 +58,8 @@ pub struct Settings {
     /// Whether the tabs come back at the next start.
     pub restore: bool,
     pub save_passwords: bool,
+    /// Whether each website's tabs form a group, instead of those the user makes.
+    pub group_by_site: bool,
 }
 
 const DEFAULTS: Settings = Settings {
@@ -68,6 +70,7 @@ const DEFAULTS: Settings = Settings {
     raised: false,
     restore: true,
     save_passwords: true,
+    group_by_site: false,
 };
 
 /// One option of one setting.
@@ -80,6 +83,7 @@ pub enum Choice {
     Raised(bool),
     Restore(bool),
     SavePasswords(bool),
+    GroupBySite(bool),
 }
 
 pub struct Row {
@@ -90,12 +94,18 @@ pub struct Row {
 }
 
 /// Every setting as the user sees it. The file uses the same names and options, so renaming one resets it.
-pub const ROWS: [Row; 7] = [
+pub const ROWS: [Row; 8] = [
     Row {
         section: "Startup",
         name: "When Litura Opens",
         note: "Tabs from last time load when you select them.",
         options: &[("Restore Tabs", Choice::Restore(true)), ("Open a New Tab", Choice::Restore(false))],
+    },
+    Row {
+        section: "Tabs",
+        name: "Group Tabs",
+        note: "By Site groups tabs from the same website. Groups you made come back when you choose By Hand.",
+        options: &[("By Hand", Choice::GroupBySite(false)), ("By Site", Choice::GroupBySite(true))],
     },
     Row {
         section: "Search",
@@ -172,6 +182,7 @@ impl Settings {
             Choice::Raised(raised) => self.raised = raised,
             Choice::Restore(restore) => self.restore = restore,
             Choice::SavePasswords(save) => self.save_passwords = save,
+            Choice::GroupBySite(by_site) => self.group_by_site = by_site,
         }
         self
     }

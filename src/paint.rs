@@ -16,6 +16,16 @@ pub const BACK: Glyph = &[&[(13., 8.), (3., 8.)], &[(7.5, 3.5), (3., 8.), (7.5, 
 pub const FORWARD: Glyph = &[&[(3., 8.), (13., 8.)], &[(8.5, 3.5), (13., 8.), (8.5, 12.5)]];
 pub const UP: Glyph = &[&[(3.5, 10.), (8., 5.5), (12.5, 10.)]];
 pub const DOWN: Glyph = &[&[(3.5, 6.), (8., 10.5), (12.5, 6.)]];
+pub const RIGHT: Glyph = &[&[(6., 3.5), (10.5, 8.), (6., 12.5)]];
+pub const EDIT: Glyph =
+    &[&[(3., 13.), (3.5, 10.), (10.5, 3.), (13., 5.5), (6., 12.5), (3., 13.)], &[(8.8, 4.7), (11.3, 7.2)]];
+pub const MORE: Glyph = &[&[(3.5, 8.), (3.6, 8.)], &[(8., 8.), (8.1, 8.)], &[(12.4, 8.), (12.5, 8.)]];
+/// A folder with a plus.
+pub const GROUP: Glyph = &[
+    &[(2., 3.5), (6., 3.5), (7.5, 5.), (14., 5.), (14., 13.), (2., 13.), (2., 3.5)],
+    &[(8., 7.), (8., 11.)],
+    &[(6., 9.), (10., 9.)],
+];
 pub const SOUND: Glyph = &[
     &[(2.5, 6.), (5., 6.), (8.5, 3.), (8.5, 13.), (5., 10.), (2.5, 10.), (2.5, 6.)],
     &[(11., 5.5), (12.2, 8.), (11., 10.5)],
@@ -191,6 +201,8 @@ pub struct Rounded {
     pub pad: (i32, i32),
     /// Of the left and the right corners.
     pub radii: (i32, i32),
+    /// Whether the shape goes on above and below the view, without corners and outline there.
+    pub open: (bool, bool),
     pub fill: u32,
     pub outline: u32,
 }
@@ -202,6 +214,9 @@ impl Rounded {
     }
 
     fn color_at(&self, x: f32, y: f32) -> u32 {
+        let middle = self.height as f32 / 2.0;
+        let y = if self.open.0 { y.max(middle) } else { y };
+        let y = if self.open.1 { y.min(middle) } else { y };
         let half = |size: i32, pad: i32| (size as f32 / 2.0 - pad as f32).max(0.0);
         let (half_width, half_height) = (half(self.width, self.pad.0), half(self.height, self.pad.1));
         let radius = if x < self.width as f32 / 2.0 { self.radii.0 } else { self.radii.1 };
@@ -299,14 +314,25 @@ mod tests {
 
     #[test]
     fn rounds_corners_and_keeps_padding_empty() {
-        let shape =
-            Rounded { width: 40, height: 40, pad: (4, 0), radii: (10, 2), fill: 0xFF11_2233, outline: 0xFF44_5566 };
+        let shape = Rounded {
+            width: 40,
+            height: 40,
+            pad: (4, 0),
+            radii: (10, 2),
+            open: (false, false),
+            fill: 0xFF11_2233,
+            outline: 0xFF44_5566,
+        };
         assert_eq!(shape.color_at(20.0, 20.0), 0xFF11_2233);
         assert_eq!(shape.color_at(20.0, 0.25), 0xFF44_5566);
         assert_eq!(shape.color_at(4.5, 0.5) >> 24, 0);
         assert_eq!(shape.color_at(34.5, 1.5), 0xFF11_2233);
         assert_eq!(shape.color_at(5.5, 1.5) >> 24, 0);
         assert_eq!(shape.color_at(2.0, 20.0) >> 24, 0);
+
+        let shape = Rounded { open: (true, false), ..shape };
+        assert_eq!(shape.color_at(5.5, 1.5), 0xFF11_2233);
+        assert_eq!(shape.color_at(5.5, 38.5) >> 24, 0);
     }
 
     #[test]

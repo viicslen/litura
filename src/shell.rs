@@ -16,7 +16,7 @@ use crate::{
     private,
     questions::{self, Question},
     saving,
-    session::{self, Saved},
+    session::{self, Group, Saved, Session},
     settings::{self, Choice},
     suggestions::{self, Suggestion},
     unloading,
@@ -32,10 +32,12 @@ use std::{
 };
 
 mod find;
+mod groups;
 mod question;
 
 pub use find::found as matches_found;
 use find::{FindCard, Search};
+use groups::{Editor, Header};
 use question::QuestionCard;
 
 pub const BLANK: &str = "about:blank";
@@ -51,6 +53,10 @@ const ROW_HEIGHT: i32 = BUTTON_SIZE + 4;
 const ICON_SIZE: i32 = 16;
 const GAP: i32 = 6;
 const RADIUS: i32 = 10;
+/// Between the box of a tab group and the rows in it.
+const BOX_INSET: i32 = 3;
+/// Around the small buttons at the end of a sidebar row.
+const SMALL_PAD: (i32, i32) = (6, (ROW_HEIGHT - BUTTON_SIZE) / 2 + 6);
 /// Between buttons that belong together, and of their corners that face each other.
 const JOINED_GAP: i32 = 2;
 const JOINED_RADIUS: i32 = 2;
@@ -121,6 +127,8 @@ enum Side {
 #[derive(Clone, Copy, PartialEq)]
 enum Item {
     Tab(u32),
+    /// The header of a group of tabs.
+    Group(u32),
     AfterTabs,
     /// The place among those that show in the top bar.
     Pin(usize),
@@ -130,7 +138,12 @@ enum Item {
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
     NewTab,
+    /// A click, which may only change the selection.
     SelectTab(u32),
+    ShowTab(u32),
+    OpenTabMenu,
+    TabMenuClosed,
+    CloseSelectedTabs,
     CloseTab(u32),
     DropTab(u32),
     CloseActiveTab,
@@ -195,6 +208,15 @@ enum Action {
     },
     ToggleMute(u32),
     MuteActiveTab,
+    NewGroup,
+    ToggleGroup(u32),
+    EditGroup(u32),
+    ColorGroup(usize),
+    Ungroup,
+    /// Keeps the new name or not.
+    CloseGroupEditor(bool),
+    CheckGroupEditor,
+    FocusGroupName,
     SaveSession,
     OpenFind,
     FindEdited,
@@ -211,6 +233,9 @@ enum Action {
     Escape,
     Nothing,
 }
+
+const GROUP_TABS: i32 = sys::cef_menu_id_t::MENU_ID_USER_FIRST as i32;
+const CLOSE_TABS: i32 = GROUP_TABS + 1;
 
 const SHIFT: u8 = 1;
 const CTRL: u8 = 2;
@@ -342,6 +367,10 @@ struct Pill {
     is_field: bool,
     /// Whether a button of the same group is on its left and right. Those keep a visible background too.
     joined: Cell<(bool, bool)>,
+    /// Whether it's a tab that the user selected beside the active one.
+    picked: Cell<bool>,
+    /// The color of the tab group around it.
+    group: Cell<Option<u32>>,
     buttons: Vec<LabelButton>,
     glow: Cell<Motion>,
     chosen: Cell<Motion>,
@@ -361,6 +390,8 @@ impl Pill {
             radius,
             is_field: false,
             joined: Cell::default(),
+            picked: Cell::default(),
+            group: Cell::default(),
             buttons,
             glow: Cell::default(),
             chosen: Cell::default(),
@@ -397,12 +428,16 @@ impl Pill {
         let (fill, outline) = if self.is_field {
             (light, mix(light, theme.accent, chosen))
         } else {
-            let fill = mix(light, mix(theme.selected, theme.foreground, 0.08 * glow), chosen);
-            (fill, fill)
+            let selected = self.group.get().map_or(theme.selected, |color| fade(color, 0.4));
+            let picked = self.picked.get();
+            let fill = mix(light, mix(selected, theme.foreground, 0.08 * glow), if picked { 0.5 } else { chosen });
+            (fill, if picked { self.group.get().unwrap_or(theme.accent) } else { fill })
         };
         let radius = |joined| if joined { JOINED_RADIUS } else { self.radius };
         let radii = (radius(left), radius(right));
-        self.shape.draw(Rounded { width, height, pad: self.pad, radii, fill, outline });
+        let inset = if self.group.get().is_some() { BOX_INSET } else { 0 };
+        let pad = (self.pad.0 + inset, self.pad.1);
+        self.shape.draw(Rounded { width, height, pad, radii, open: (false, false), fill, outline });
     }
 }
 
@@ -524,6 +559,8 @@ impl Grip {
 struct Tab {
     id: u32,
     page: Page,
+    /// The group that the user put it in, which only shows while tabs are grouped by hand.
+    group: Option<u32>,
     button: LabelButton,
     close: LabelButton,
     row: Row,
@@ -535,7 +572,37 @@ struct Tab {
 #[derive(Clone)]
 struct Row {
     pill: Rc<Pill>,
+    /// The part of the group's box that lies behind this row.
+    back: Rc<Shape>,
+    full_height: i32,
     height: Rc<Cell<i32>>,
+    /// The share of the full height.
+    share: Rc<Cell<Motion>>,
+}
+
+impl Row {
+    fn new(parts: &[(View, i32)], buttons: &[&LabelButton], full_height: i32, pad: i32) -> Self {
+        let content = panel(None);
+        stack(&content, true, Insets { right: GAP, ..Default::default() }, 0, parts);
+        let height = Rc::new(Cell::new(full_height));
+        let view = panel_create(Some(&mut RowHeight::new(height.clone()))).expect("CEF could not create a row");
+        let pill = Rc::new(Pill::new(view, View::from(&content), buttons, (GAP, pad), RADIUS));
+        let back = Rc::new(Shape::new());
+        pill.view.add_child_view_at(Some(&mut View::from(&back.view)), 0);
+        Self { pill, back, full_height, height, share: Rc::new(Cell::new(Motion { value: 1.0, target: 1.0 })) }
+    }
+
+    fn open(&self, open: bool) {
+        self.share.set(Motion { target: open as u8 as f32, ..self.share.get() });
+    }
+
+    fn step(&self, share: f32) -> bool {
+        let mut own = self.share.get();
+        let moving = own.step(share);
+        self.share.set(own);
+        self.height.set((self.full_height as f32 * own.value).round() as i32);
+        moving
+    }
 }
 
 #[derive(Clone)]
@@ -599,7 +666,8 @@ impl Card {
         self.view.set_insets(Some(&Insets { bottom: shown - height, ..Default::default() }));
         self.view.layout();
         let (fill, outline) = (theme.card, theme.card_outline);
-        self.shape.draw(Rounded { width, height, pad: (0, 0), radii: (CARD_RADIUS, CARD_RADIUS), fill, outline });
+        let radii = (CARD_RADIUS, CARD_RADIUS);
+        self.shape.draw(Rounded { width, height, pad: (0, 0), radii, open: (false, false), fill, outline });
     }
 }
 
@@ -610,8 +678,14 @@ struct Ui {
     sidebar_shape: Rc<Shape>,
     pin_tabs: LabelButton,
     pin_tabs_pill: Rc<Pill>,
-    /// Holds the pin and the space beside it, which the closed sidebar has no room for.
+    /// Holds the buttons for a new group and the pin, which the closed sidebar has no room for.
     pin_tabs_area: Panel,
+    /// Opens a menu for the selected tabs. CEF doesn't report right clicks on them.
+    tab_menu: LabelButton,
+    tab_menu_pill: Rc<Pill>,
+    new_group: LabelButton,
+    new_group_pill: Rc<Pill>,
+    group_editor: Editor,
     /// Widens the free space beside the page while the tabs are pinned.
     pinned_tabs_slot: Panel,
     backdrop: Panel,
@@ -704,9 +778,22 @@ struct Shell {
     ui: Option<Ui>,
     data_dir: PathBuf,
     tabs: Vec<Tab>,
-    /// Rows of closed tabs that still shrink, with their share of the full height.
-    leaving: Vec<(Row, Motion)>,
+    /// Rows of closed tabs and former groups that still shrink.
+    leaving: Vec<Row>,
+    /// What the user made, even while tabs are grouped by website.
+    groups: Vec<Group>,
+    collapsed_sites: Vec<String>,
+    /// Of the groups that show, in their order.
+    headers: Vec<Header>,
+    /// The header of the group that the user gives a name and color.
+    editing: Option<u32>,
     active: Option<u32>,
+    /// What the user picked beside the active tab, to move or group them together.
+    selected: Vec<u32>,
+    /// Keeps the sidebar open while the pointer is on the menu.
+    tab_menu_open: bool,
+    /// The event flags of the last key event. CEF doesn't say which keys are down during a click.
+    held: u32,
     apps: Vec<WebApp>,
     open_app: Option<u32>,
     /// The open app, or the last one while the panel slides away.
@@ -809,6 +896,20 @@ impl Shell {
         self.tabs.iter().find(|tab| Some(tab.id) == self.active)
     }
 
+    fn is_selected(&self, id: u32) -> bool {
+        self.active == Some(id) || self.selected.contains(&id)
+    }
+
+    /// The active tab and those picked beside it, in their order.
+    fn selection(&self) -> Vec<u32> {
+        self.tabs.iter().map(|tab| tab.id).filter(|id| self.is_selected(*id)).collect()
+    }
+
+    fn is_dragged(&self, id: u32) -> bool {
+        let Some(Item::Tab(dragged)) = self.dragged_item() else { return false };
+        dragged == id || self.is_selected(dragged) && self.is_selected(id)
+    }
+
     fn opened_app(&self) -> Option<&WebApp> {
         self.apps.iter().find(|app| Some(app.id) == self.open_app)
     }
@@ -873,6 +974,16 @@ impl Shell {
         app.is_some_and(|own| own.identifier() == browser)
     }
 
+    /// Whether a page that the user doesn't see waits for an answer.
+    fn asks(&self, tab: &Tab) -> bool {
+        self.active != Some(tab.id)
+            && tab
+                .page
+                .view
+                .browser()
+                .is_some_and(|browser| self.questions.iter().any(|question| question.browser == browser.identifier()))
+    }
+
     fn dragged_item(&self) -> Option<Item> {
         self.dragged.filter(|(_, since)| since.elapsed() < DRAG).map(|(item, _)| item)
     }
@@ -882,8 +993,15 @@ impl Shell {
         if private::is_on() || !settings::current().restore {
             return String::new();
         }
-        let saved = |tab: &Tab| Saved::new(&tab.page.url, &tab.page.title, self.active == Some(tab.id));
-        session::write(&self.tabs.iter().filter_map(saved).collect::<Vec<_>>())
+        let saved = |tab: &Tab| {
+            let saved = Saved::new(&tab.page.url, &tab.page.title, self.active == Some(tab.id))?;
+            Some(Saved { group: tab.group, ..saved })
+        };
+        session::write(&Session {
+            groups: self.groups.clone(),
+            collapsed_sites: self.collapsed_sites.clone(),
+            tabs: self.tabs.iter().filter_map(saved).collect(),
+        })
     }
 
     fn save_session(&self) {
@@ -894,9 +1012,10 @@ impl Shell {
 
     fn pills(&self) -> Vec<Rc<Pill>> {
         let tabs = self.tabs.iter().flat_map(|tab| [&tab.row.pill, &tab.close_pill, &tab.sound_pill]);
-        let leaving = self.leaving.iter().map(|(row, _)| &row.pill);
+        let leaving = self.leaving.iter().map(|row| &row.pill);
+        let headers = self.headers.iter().flat_map(Header::pills);
         let apps = self.apps.iter().map(|app| &app.pill);
-        self.ui.iter().flat_map(|ui| &ui.pills).chain(tabs).chain(leaving).chain(apps).cloned().collect()
+        self.ui.iter().flat_map(|ui| &ui.pills).chain(tabs).chain(leaving).chain(headers).chain(apps).cloned().collect()
     }
 
     fn pages_mut(&mut self) -> impl Iterator<Item = &mut Page> {
@@ -1265,12 +1384,24 @@ pub fn add_tab(view: BrowserView, url: String, foreground: bool) {
 fn add_waiting_tab(saved: &Saved, icon: Option<Icon>, index: usize) -> Option<u32> {
     let view = handlers::create_view(&saved.url, RuntimeStyle::ALLOY)?;
     let page = Page { title: saved.title.clone(), icon, waiting: true, ..Page::new(view, saved.url.clone()) };
-    insert_tab(page, index)
+    let id = insert_tab(page, index)?;
+    update(|shell| shell.tabs[index].group = saved.group);
+    Some(id)
 }
 
 fn restore_tabs() {
     let Some((shell, _)) = snapshot() else { return };
-    let saved = if settings::current().restore { session::load(&shell.data_dir.join("session")) } else { Vec::new() };
+    if !settings::current().restore {
+        return;
+    }
+    let Session { groups, collapsed_sites, tabs: mut saved } = session::load(&shell.data_dir.join("session"));
+    // New ids, because apps already have some of the saved ones.
+    let ids: HashMap<u32, u32> = groups.iter().map(|group| (group.id, update(Shell::next_id))).collect();
+    saved.iter_mut().for_each(|tab| tab.group = tab.group.and_then(|id| ids.get(&id).copied()));
+    update(|shell| {
+        shell.groups = groups.into_iter().map(|group| Group { id: ids[&group.id], ..group }).collect();
+        shell.collapsed_sites = collapsed_sites;
+    });
     let icons = history::icons(&shell.data_dir.join("Default"), saved.iter().map(|tab| tab.url.as_str()));
     let mut active = None;
     for (index, tab) in saved.iter().enumerate() {
@@ -1289,29 +1420,6 @@ fn reopen_tab() {
     if let Some(id) = add_waiting_tab(&saved, None, index) {
         select_tab(id);
     }
-}
-
-fn move_tab(id: u32, to: usize) {
-    let Some((shell, ui)) = snapshot() else { return };
-    let Some(from) = shell.tabs.iter().position(|tab| tab.id == id) else { return };
-    let to = to.min(shell.tabs.len() - 1);
-    let place = |tab: &Tab| place_in_list(&ui, tab);
-    let row = place(&shell.tabs[to]);
-    ui.tab_list.reorder_child_view(Some(&mut View::from(&shell.tabs[from].row.pill.view)), row);
-    update(|shell| {
-        let tab = shell.tabs.remove(from);
-        shell.tabs.insert(to, tab);
-    });
-    render();
-}
-
-/// Rows of closed tabs may still lie between the others.
-fn place_in_list(ui: &Ui, tab: &Tab) -> i32 {
-    let mut row = View::from(&tab.row.pill.view);
-    let rows = ui.tab_list.child_view_count() as i32;
-    (0..rows)
-        .find(|index| ui.tab_list.child_view_at(*index).is_some_and(|view| view.is_same(Some(&mut row)) != 0))
-        .unwrap_or(rows - 1)
 }
 
 /// CEF tells nothing about a pointer that moves with its button down. But the pressed tab says when the pointer leaves
@@ -1345,30 +1453,24 @@ fn touched(item: Item, state: ButtonState) {
 }
 
 fn insert_tab(page: Page, index: usize) -> Option<u32> {
-    let (shell, ui) = snapshot()?;
+    let (_, ui) = snapshot()?;
     let id = update(Shell::next_id);
     let button = button("", "", Action::SelectTab(id));
     align_with_bar_icons(&button);
     let close = button_with_name("Close Tab", Action::CloseTab(id));
     remove_tooltip(&close);
-    let close_pill = Pill::around(&close, (6, (ROW_HEIGHT - BUTTON_SIZE) / 2 + 6));
-    let content = panel(None);
-    let padding = Insets { right: GAP, ..Default::default() };
+    let close_pill = Pill::around(&close, SMALL_PAD);
     let sound = button_with_name("Mute Tab", Action::ToggleMute(id));
     remove_tooltip(&sound);
-    let sound_pill = Pill::around(&sound, (6, (ROW_HEIGHT - BUTTON_SIZE) / 2 + 6));
+    let sound_pill = Pill::around(&sound, SMALL_PAD);
     let parts = [(View::from(&button), 1), (View::from(&sound_pill.view), 0), (View::from(&close_pill.view), 0)];
-    stack(&content, true, padding, 0, &parts);
-    let height = Rc::new(Cell::new(ROW_HEIGHT));
-    let view_of_row = panel_create(Some(&mut RowHeight::new(height.clone()))).expect("CEF could not create a tab");
-    let pill = Rc::new(Pill::new(view_of_row, View::from(&content), &[&button, &sound, &close], (GAP, 2), RADIUS));
-    // The last child fills the space below the tabs.
+    let row = Row::new(&parts, &[&button, &sound, &close], ROW_HEIGHT, 2);
+    // The last child fills the space below the tabs. The next render finds the right place among the others.
     let end = ui.tab_list.child_view_count() as i32 - 1;
-    let place = shell.tabs.get(index).map_or(end, |next| place_in_list(&ui, next));
-    ui.tab_list.add_child_view_at(Some(&mut View::from(&pill.view)), place);
+    ui.tab_list.add_child_view_at(Some(&mut View::from(&row.pill.view)), end);
 
-    let row = Row { pill, height };
-    update(|shell| shell.tabs.insert(index, Tab { id, page, button, close, row, close_pill, sound, sound_pill }));
+    let tab = Tab { id, page, group: None, button, close, row, close_pill, sound, sound_pill };
+    update(|shell| shell.tabs.insert(index, tab));
     Some(id)
 }
 
@@ -1377,7 +1479,10 @@ fn select_tab(id: u32) {
         stop_filling();
         find::close(false);
     }
-    update(|shell| shell.active = Some(id));
+    update(|shell| {
+        shell.active = Some(id);
+        shell.selected.clear();
+    });
     render();
     show_address();
     badges_changed();
@@ -1396,6 +1501,56 @@ fn select_tab(id: u32) {
     } else {
         tab.page.view.request_focus();
     }
+}
+
+/// With Ctrl, adds a tab to the selection or takes it out. With Shift, selects all from the active tab to this one.
+fn click_tab(id: u32) {
+    let picked = update(|shell| {
+        let is_held = |flag: sys::cef_event_flags_t| shell.held & flag.0 != 0;
+        let place = |id| shell.tabs.iter().position(|tab| Some(tab.id) == id);
+        if is_held(sys::cef_event_flags_t::EVENTFLAG_SHIFT_DOWN) {
+            let (Some(from), Some(to)) = (place(shell.active), place(Some(id))) else { return false };
+            let shown = shell.tabs[from.min(to)..=from.max(to)].iter().filter(|tab| tab.row.height.get() > 0);
+            shell.selected = shown.map(|tab| tab.id).filter(|id| Some(*id) != shell.active).collect();
+        } else if !is_held(sys::cef_event_flags_t::EVENTFLAG_CONTROL_DOWN) {
+            return false;
+        } else if shell.selected.contains(&id) {
+            shell.selected.retain(|other| *other != id);
+        } else if shell.active != Some(id) {
+            shell.selected.push(id);
+        }
+        true
+    });
+    if picked { render() } else { select_tab(id) }
+}
+
+fn open_tab_menu() {
+    let Some((_, ui)) = snapshot() else { return };
+    let Some(mut menu) = menu_model_create(Some(&mut TabMenu::new())) else { return };
+    if !settings::current().group_by_site {
+        menu.add_item(GROUP_TABS, Some(&"Group Tabs".into()));
+    }
+    menu.add_item(CLOSE_TABS, Some(&"Close Tabs".into()));
+    update(|shell| shell.tab_menu_open = true);
+    let button = ui.tab_menu.bounds_in_screen();
+    let below = Point { x: button.x, y: button.y + button.height };
+    ui.window.show_menu(Some(&mut menu), Some(&below), MenuAnchorPosition::TOPLEFT);
+}
+
+fn close_selected_tabs() {
+    let Some((shell, _)) = snapshot() else { return };
+    let selection = shell.selection();
+    let at = shell.tabs.iter().position(|tab| Some(tab.id) == shell.active).unwrap_or_default();
+    let (before, after) = shell.tabs.split_at(at);
+    // Otherwise each closed tab could show and load the next one that is about to close.
+    if let Some(rest) = after.iter().chain(before.iter().rev()).find(|tab| !selection.contains(&tab.id)) {
+        select_tab(rest.id);
+    }
+    selection.into_iter().for_each(close_tab);
+}
+
+pub fn keys_held(modifiers: u32) {
+    update(|shell| shell.held = modifiers);
 }
 
 fn step_tab(step: isize) {
@@ -1438,7 +1593,7 @@ fn drop_tab(id: u32) {
     let tab = update(|shell| {
         let tab = shell.tabs.remove(index);
         if let Some(saved) = Saved::new(&tab.page.url, &tab.page.title, false) {
-            shell.closed.push((index, saved));
+            shell.closed.push((index, Saved { group: tab.group, ..saved }));
             let excess = shell.closed.len().saturating_sub(CLOSED_TABS);
             shell.closed.drain(..excess);
         }
@@ -1466,7 +1621,8 @@ fn drop_tab(id: u32) {
     tab.close_pill.view.set_visible(0);
     tab.sound_pill.view.set_visible(0);
     tab.row.pill.choose(false);
-    update(|shell| shell.leaving.push((tab.row, Motion { value: 1.0, target: 0.0 })));
+    tab.row.open(false);
+    update(|shell| shell.leaving.push(tab.row));
     if tab.page.is_chrome() {
         tab.page.view.set_visible(0);
         load_chrome(&ui.chrome, BLANK);
@@ -1614,7 +1770,7 @@ pub fn ask_question(question: Question) -> bool {
             .tabs
             .iter()
             .find(|tab| shows(&tab.page))
-            .map(|tab| if shell.active == Some(tab.id) { Action::Render } else { Action::SelectTab(tab.id) });
+            .map(|tab| if shell.active == Some(tab.id) { Action::Render } else { Action::ShowTab(tab.id) });
         let app = || shell.apps.iter().find(|app| app.page.as_ref().is_some_and(shows));
         tab.or_else(|| {
             let app = app()?;
@@ -2680,8 +2836,12 @@ fn check_hover() {
         return;
     };
     let tab_buttons = shell.tabs.iter().flat_map(|tab| [&tab.button, &tab.close, &tab.sound]);
-    let hovered = tab_buttons.chain([&ui.new_tab, &ui.pin_tabs, &ui.sidebar_space]).any(is_hovered)
-        || matches!(shell.dragged_item(), Some(Item::Tab(_)));
+    let header_buttons = shell.headers.iter().flat_map(|header| [&header.button, &header.edit]);
+    let other_buttons = [&ui.new_tab, &ui.tab_menu, &ui.new_group, &ui.pin_tabs, &ui.sidebar_space];
+    let hovered = tab_buttons.chain(header_buttons).chain(other_buttons).any(is_hovered)
+        || shell.editing.is_some()
+        || shell.tab_menu_open
+        || matches!(shell.dragged_item(), Some(Item::Tab(_) | Item::Group(_)));
     let left = hovered || is_hovered(&ui.beside_tabs.0);
     let on_edge = !shell.pinned.tabs && (is_hovered(&ui.tabs_edge.0) || shell.on_tabs_edge && !left);
     if on_edge != shell.on_tabs_edge {
@@ -2745,19 +2905,10 @@ fn run(action: Action) {
         Action::ReopenTab => reopen_tab(),
         Action::PrivateWindow => private::open_window(),
         Action::Move(step) if step_pin(step) => {}
-        Action::Move(step) => {
-            let place = SHELL.with_borrow(|shell| {
-                let index = shell.tabs.iter().position(|tab| Some(tab.id) == shell.active)?;
-                Some((shell.active?, index.checked_add_signed(step)?))
-            });
-            if let Some((id, to)) = place {
-                move_tab(id, to);
-            }
-        }
+        Action::Move(step) => groups::move_active(step),
         Action::DropOn { item, target } => match (item, target) {
-            (Item::Tab(tab), Item::Tab(_) | Item::AfterTabs) => {
-                let to = SHELL.with_borrow(|shell| shell.tabs.iter().position(|other| Item::Tab(other.id) == target));
-                move_tab(tab, to.unwrap_or(usize::MAX));
+            (Item::Tab(_) | Item::Group(_), Item::Tab(_) | Item::Group(_) | Item::AfterTabs) => {
+                groups::drop_on(item, target);
             }
             (Item::Pin(from), Item::Pin(to)) => {
                 update(|shell| shell.move_pin(from, to));
@@ -2775,6 +2926,14 @@ fn run(action: Action) {
                 toggle_mute(id);
             }
         }
+        Action::NewGroup => groups::add(),
+        Action::ToggleGroup(id) => groups::toggle(id),
+        Action::EditGroup(id) => groups::edit(id),
+        Action::ColorGroup(color) => groups::set_color(color),
+        Action::Ungroup => groups::ungroup(),
+        Action::CloseGroupEditor(keep) => groups::close_editor(keep),
+        Action::CheckGroupEditor => groups::check_editor(),
+        Action::FocusGroupName => groups::focus_name(),
         Action::SaveSession => SHELL.with_borrow(|shell| {
             if !shell.window_closing {
                 shell.save_session();
@@ -2809,7 +2968,14 @@ fn run(action: Action) {
         }
         Action::Escape => escape(),
         Action::NewTab => open_tab(BLANK, true),
-        Action::SelectTab(id) => select_tab(id),
+        Action::SelectTab(id) => click_tab(id),
+        Action::ShowTab(id) => select_tab(id),
+        Action::OpenTabMenu => open_tab_menu(),
+        Action::TabMenuClosed => {
+            update(|shell| shell.tab_menu_open = false);
+            check_hover();
+        }
+        Action::CloseSelectedTabs => close_selected_tabs(),
         Action::CloseTab(id) => close_tab(id),
         Action::DropTab(id) => drop_tab(id),
         Action::CloseActiveTab => {
@@ -2980,11 +3146,8 @@ fn frame() {
             | shell.question_open.step(share)
             | shell.find_open.step(share);
         let closed = visible != (shell.panel_visible(), shell.rail_visible());
-        let rows_moving = shell.leaving.iter_mut().fold(false, |any, (row, share_left)| {
-            let moving = share_left.step(share);
-            row.height.set((ROW_HEIGHT as f32 * share_left.value).round() as i32);
-            any | moving
-        });
+        let rows = shell.leaving.iter().chain(shell.tabs.iter().map(|tab| &tab.row));
+        let rows_moving = rows.fold(false, |any, row| any | row.step(share));
         Some((share, shell.sidebar_width.step(share) | panels_moving | rows_moving, closed))
     }) else {
         return;
@@ -2995,10 +3158,10 @@ fn frame() {
     for pill in shell.pills() {
         moving |= pill.step(share);
     }
-    for (row, _) in shell.leaving.iter().filter(|(row, _)| row.height.get() == 0) {
+    for row in shell.leaving.iter().filter(|row| row.height.get() == 0) {
         ui.tab_list.remove_child_view(Some(&mut View::from(&row.pill.view)));
     }
-    update(|shell| shell.leaving.retain(|(row, _)| row.height.get() > 0));
+    update(|shell| shell.leaving.retain(|row| row.height.get() > 0));
     if moving {
         later(Action::Frame, FRAME_MS);
     } else {
@@ -3079,6 +3242,7 @@ fn render() {
         shell.find_open.target = shell.search.is_some() as u8 as f32;
     });
     show_question();
+    groups::render();
     let waiting = update(|shell| {
         let active = shell.active;
         let page = &mut shell.tabs.iter_mut().find(|tab| Some(tab.id) == active)?.page;
@@ -3121,6 +3285,7 @@ fn render() {
         &ui.request_card.view,
         &ui.question.card.view,
         ui.find.root(),
+        &ui.group_editor.card.view,
         &ui.grips[0].view,
         &ui.grips[1].view,
     ] {
@@ -3146,9 +3311,8 @@ fn render() {
     }
     let close_glyphs = shell.tabs.iter().map(|tab| (&tab.close, paint::CLOSE));
     let sound_glyphs = shell.tabs.iter().map(|tab| (&tab.sound, tab.page.sound().unwrap_or(paint::SOUND)));
-    for (button, glyph) in
-        ui.glyphs.iter().map(|(button, glyph)| (button, *glyph)).chain(close_glyphs).chain(sound_glyphs)
-    {
+    let own_glyphs = ui.glyphs.iter().map(|(button, glyph)| (button, *glyph));
+    for (button, glyph) in own_glyphs.chain(close_glyphs).chain(sound_glyphs) {
         button.set_image(ButtonState::NORMAL, paint::glyph(glyph, theme.foreground).as_mut());
         button.set_image(ButtonState::DISABLED, paint::glyph(glyph, fade(theme.foreground, 0.35)).as_mut());
     }
@@ -3158,11 +3322,8 @@ fn render() {
         let name = tab.page.name();
         let icon = tab.page.icon.as_ref().map(|icon| icon.image.clone());
         let glyph = pages::Page::at(&tab.page.url).map_or(paint::PAGE, pages::Page::glyph);
-        let asks = tab.page.view.browser().is_some_and(|browser| {
-            !active && shell.questions.iter().any(|question| question.browser == browser.identifier())
-        });
         let sound = tab.page.sound().filter(|_| !shell.expanded());
-        let mut icon = if asks {
+        let mut icon = if shell.asks(tab) {
             paint::glyph(paint::ASKS, theme.accent)
         } else if let Some(sound) = sound {
             paint::glyph(sound, theme.foreground)
@@ -3172,13 +3333,21 @@ fn render() {
         tab.button.set_image(ButtonState::NORMAL, icon.as_mut());
         let mute = CefString::from(if tab.page.muted { "Unmute Tab" } else { "Mute Tab" });
         tab.sound.set_accessible_name(Some(&mute));
-        tab.button.set_accessible_name(Some(&CefString::from(name)));
-        let faint = tab.page.unloaded || tab.page.waiting || shell.dragged_item() == Some(Item::Tab(tab.id));
+        let selected = shell.selected.contains(&tab.id);
+        let name = if selected { format!("{name}, selected") } else { name.into() };
+        tab.button.set_accessible_name(Some(&CefString::from(name.as_str())));
+        let faint = tab.page.unloaded || tab.page.waiting || shell.is_dragged(tab.id);
         tab.button.set_enabled_text_colors(fade(theme.foreground, if faint { 0.6 } else { 1.0 }));
         tab.row.pill.choose(active);
+        tab.row.pill.picked.set(selected);
         // An empty page would show as a white sheet, even in dark mode.
         tab.page.view.set_visible((active && tab.page.url != BLANK) as _);
     }
+
+    shell.headers.iter().for_each(|header| header.render(&shell, theme));
+    ui.tab_menu_pill.view.set_visible(!shell.selected.is_empty() as _);
+    ui.new_group_pill.view.set_visible(!settings::current().group_by_site as _);
+    ui.group_editor.render(&shell, theme);
 
     if let Some(tab) = shell.active_tab() {
         ui.window.set_title(Some(&CefString::from(tab.page.name())));
@@ -3403,6 +3572,13 @@ fn place(shell: &Shell, ui: &Ui) {
     set_label(&ui.new_tab, if collapsed { "" } else { "New Tab" });
     for tab in &shell.tabs {
         set_label(&tab.button, if collapsed { "" } else { tab.page.name() });
+        let shown = (tab.row.height.get() > 0) as i32;
+        if tab.row.pill.view.is_visible() != shown {
+            tab.row.pill.view.set_visible(shown);
+        }
+    }
+    for header in &shell.headers {
+        set_label(&header.button, &if collapsed { String::new() } else { header.label(shell) });
     }
     let roomy = (width > expanded_width / 2) as i32;
     for tab in &shell.tabs {
@@ -3411,17 +3587,25 @@ fn place(shell: &Shell, ui: &Ui) {
             tab.sound_pill.view.set_visible(shown);
         }
     }
-    let close_buttons = shell.tabs.iter().map(|tab| (&tab.close_pill.view, &tab.close));
-    for (area, button) in close_buttons.chain([(&ui.pin_tabs_area, &ui.pin_tabs)]) {
-        if area.is_visible() != roomy {
-            area.set_visible(roomy);
+    let close_buttons = shell.tabs.iter().map(|tab| (&tab.close_pill.view, &tab.close, true));
+    let header_buttons =
+        shell.headers.iter().flat_map(|header| [(&header.edit_pill.view, &header.edit, header.can_edit())]);
+    let top_buttons = [
+        (&ui.pin_tabs_area, &ui.pin_tabs, true),
+        (&ui.pin_tabs_area, &ui.new_group, true),
+        (&ui.pin_tabs_area, &ui.tab_menu, true),
+    ];
+    for (area, button, usable) in close_buttons.chain(header_buttons).chain(top_buttons) {
+        let shown = (roomy != 0 && usable) as i32;
+        if area.is_visible() != shown {
+            area.set_visible(shown);
             // CEF just compared the pointer with where the button was before, and may think it's hovered.
             button.set_state(ButtonState::NORMAL);
         }
     }
 
-    let leaving_height: i32 = shell.leaving.iter().map(|(row, _)| row.height.get()).sum();
-    let tabs_height = shell.tabs.len() as i32 * ROW_HEIGHT + leaving_height;
+    let rows = shell.tabs.iter().map(|tab| &tab.row).chain(shell.headers.iter().map(|header| &header.row));
+    let tabs_height: i32 = rows.chain(&shell.leaving).map(|row| row.height.get()).sum();
     // Sized before its scroll view, which otherwise marks the list as cut off while the bar shrinks.
     ui.tab_list.set_size(Some(&Size { width, height: tabs_height }));
     ui.sidebar_overlay.set_bounds(Some(&Rect { x: 0, y: 0, width, height }));
@@ -3439,6 +3623,7 @@ fn place(shell: &Shell, ui: &Ui) {
             height,
             pad: (0, GAP / 2),
             radii: (CARD_RADIUS, CARD_RADIUS),
+            open: (false, false),
             fill: theme.card,
             outline: theme.card_outline,
         });
@@ -3447,6 +3632,8 @@ fn place(shell: &Shell, ui: &Ui) {
     let list_height = ui.tab_scroll.size().height.max(tabs_height);
     ui.tab_list.set_size(Some(&Size { width, height: list_height }));
     ui.tab_list.layout();
+    groups::draw_boxes(shell, theme);
+    ui.group_editor.place(shell, theme, &window);
 
     let rail = window.width - BAR_WIDTH;
     let panel_width = GAP + app_width + GAP / 2;
@@ -3468,6 +3655,7 @@ fn place(shell: &Shell, ui: &Ui) {
             height,
             pad: (0, GAP / 2),
             radii: (CARD_RADIUS, CARD_RADIUS),
+            open: (false, false),
             fill: theme.card,
             outline: theme.card_outline,
         });
@@ -3856,7 +4044,16 @@ fn build(window: &Window) -> Ui {
     pin_tabs.set_minimum_size(Some(&Size { width: BUTTON_SIZE, height: ROW_HEIGHT }));
     let pin_tabs_pill = Pill::around(&pin_tabs, (0, 2));
     let pin_tabs_area = panel(None);
-    stack(&pin_tabs_area, true, Insets { right: GAP, ..none() }, 0, &[(View::from(&pin_tabs_pill.view), 0)]);
+    let new_group = button_with_name("New Group", Action::NewGroup);
+    remove_tooltip(&new_group);
+    new_group.set_minimum_size(Some(&Size { width: BUTTON_SIZE, height: ROW_HEIGHT }));
+    let new_group_pill = Pill::around(&new_group, (0, 2));
+    let tab_menu = button_with_name("Actions for Selected Tabs", Action::OpenTabMenu);
+    remove_tooltip(&tab_menu);
+    tab_menu.set_minimum_size(Some(&Size { width: BUTTON_SIZE, height: ROW_HEIGHT }));
+    let tab_menu_pill = Pill::around(&tab_menu, (0, 2));
+    let parts = [&tab_menu_pill, &new_group_pill, &pin_tabs_pill].map(|pill| (View::from(&pill.view), 0));
+    stack(&pin_tabs_area, true, Insets { right: GAP, ..none() }, 0, &parts);
     let top_row = panel(None);
     stack(&top_row, true, none(), 0, &[(View::from(&new_tab_pill.view), 1), (View::from(&pin_tabs_area), 0)]);
     // CEF reports hovering only for buttons, so one fills the space below the tabs.
@@ -3919,6 +4116,7 @@ fn build(window: &Window) -> Ui {
     let beside_tabs = sensor();
     let backdrop_overlay = overlay(window, View::from(&backdrop), false);
     let sidebar_overlay = overlay(window, View::from(&sidebar), false);
+    let group_editor = Editor::new(window);
 
     let grips = [("Resize Tabs", Side::Tabs), ("Resize Side Panel", Side::Panel)];
     let grips = grips.map(|(name, side)| Grip::new(window, name, side));
@@ -3980,6 +4178,8 @@ fn build(window: &Window) -> Ui {
         remove_app_pill,
         add_app_pill,
         pin_tabs_pill.clone(),
+        tab_menu_pill.clone(),
+        new_group_pill.clone(),
         pin_panel_pill.clone(),
         toggle_rail_pill.clone(),
         settings_pill.clone(),
@@ -3990,6 +4190,7 @@ fn build(window: &Window) -> Ui {
         block_pill,
         allow_pill,
     ];
+    pills.extend(group_editor.pills());
     pills.extend(question.pills().into_iter().chain(find.pills()));
     pills.extend(suggestion_rows.iter().map(|row| row.pill.clone()));
     pills.extend(extension_rows.iter().flat_map(|row| [row.pill.clone(), row.pin_pill.clone()]));
@@ -4004,6 +4205,8 @@ fn build(window: &Window) -> Ui {
         (open_in_tab, paint::OPEN),
         (add_app.clone(), paint::PLUS),
         (pin_tabs.clone(), paint::PIN),
+        (tab_menu.clone(), paint::MORE),
+        (new_group.clone(), paint::GROUP),
         (pin_panel.clone(), paint::PIN),
         (toggle_rail.clone(), paint::SIDE_PANEL),
         (extensions, paint::PUZZLE),
@@ -4027,6 +4230,11 @@ fn build(window: &Window) -> Ui {
         sidebar_shape,
         pinned_tabs_slot,
         pin_tabs_area,
+        tab_menu,
+        tab_menu_pill,
+        new_group,
+        new_group_pill,
+        group_editor,
         backdrop,
         backdrop_overlay,
         sidebar_overlay,
@@ -4186,6 +4394,24 @@ wrap_panel_delegate! {
     impl PanelDelegate {}
 }
 
+wrap_menu_model_delegate! {
+    struct TabMenu {}
+
+    impl MenuModelDelegate {
+        fn execute_command(&self, _menu: Option<&mut MenuModel>, command_id: i32, _event_flags: EventFlags) {
+            match command_id {
+                GROUP_TABS => later(Action::NewGroup, 0),
+                CLOSE_TABS => later(Action::CloseSelectedTabs, 0),
+                _ => {}
+            }
+        }
+
+        fn menu_closed(&self, _menu: Option<&mut MenuModel>) {
+            later(Action::TabMenuClosed, HOVER_DELAY_MS);
+        }
+    }
+}
+
 wrap_button_delegate! {
     struct ActionButton {
         action: Action,
@@ -4194,6 +4420,9 @@ wrap_button_delegate! {
     impl ViewDelegate {
         fn on_blur(&self, _view: Option<&mut View>) {
             let in_list = Action::OpenPage(pages::Page::Extensions);
+            if matches!(self.action, Action::ColorGroup(_) | Action::Ungroup) {
+                later(Action::CheckGroupEditor, FOCUS_MS);
+            }
             if matches!(self.action, Action::OpenExtension(_) | Action::PinExtension(_)) || self.action == in_list {
                 later(Action::CheckExtensions, FOCUS_MS);
             }
@@ -4211,12 +4440,13 @@ wrap_button_delegate! {
             let state = button.map_or(ButtonState::NORMAL, |button| button.state());
             match self.action {
                 Action::SelectTab(id) => touched(Item::Tab(id), state),
+                Action::ToggleGroup(id) => touched(Item::Group(id), state),
                 Action::OpenPinnedExtension(index) => touched(Item::Pin(index), state),
                 Action::SidebarSpace if state == ButtonState::HOVERED => touched(Item::AfterTabs, state),
                 Action::ToggleExtensions if state == ButtonState::HOVERED => touched(Item::AfterPins, state),
                 _ => {}
             }
-            if matches!(self.action, Action::NewTab | Action::PinTabs | Action::SelectTab(_) | Action::CloseTab(_) | Action::ToggleMute(_) | Action::SidebarSpace) {
+            if matches!(self.action, Action::NewTab | Action::PinTabs | Action::SelectTab(_) | Action::CloseTab(_) | Action::ToggleMute(_) | Action::SidebarSpace | Action::NewGroup | Action::OpenTabMenu | Action::ToggleGroup(_) | Action::EditGroup(_)) {
                 later(Action::CheckHover, HOVER_DELAY_MS);
             }
             if self.action == Action::TabsEdge {
@@ -4357,15 +4587,25 @@ wrap_window_delegate! {
             1
         }
 
+        fn on_window_activation_changed(&self, _window: Option<&mut Window>, _active: i32) {
+            // Other windows get to know when the user lets go of a key there.
+            keys_held(0);
+        }
+
         /// Only gets the keys that nothing else used.
         fn on_key_event(&self, _window: Option<&mut Window>, event: Option<&KeyEvent>) -> i32 {
+            event.iter().for_each(|event| keys_held(event.modifiers));
             let escapes = event
                 .is_some_and(|event| event.type_ == KeyEventType::RAWKEYDOWN && event.windows_key_code == VK_ESCAPE);
             let closes = escapes && SHELL.with_borrow(|shell| shell.show_extensions);
             if closes {
                 later(Action::ToggleExtensions, 0);
             }
-            closes as _
+            let edits = escapes && SHELL.with_borrow(|shell| shell.editing.is_some());
+            if edits {
+                later(Action::CloseGroupEditor(false), 0);
+            }
+            (closes || edits) as _
         }
 
         fn can_close(&self, _window: Option<&mut Window>) -> i32 {

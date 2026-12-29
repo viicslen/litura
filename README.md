@@ -39,6 +39,7 @@ Pages from your history come first, then searches from Google, DuckDuckGo, Brave
 - **Passwords.** Litura offers to save them after you sign in, and fills one in when you pick the account.
 - **Private windows.** Litura forgets what you do in one. The data stays in memory until you close it, and only downloaded files remain.
 - **Tabs that come back.** Litura opens with the tabs you had, and loads each one when you select it. Drag tabs to sort them, and mute the ones that play sound.
+- **Tab groups.** The folder button above the tabs starts a group with the selected tabs. Select more with <kbd>Ctrl</kbd> or <kbd>Shift</kbd> and a click, and the ⋯ button groups or closes them. Drag tabs onto a group to add them, and select its name to collapse it. The pencil changes its name and color. Litura can also group tabs by website, which you choose in the settings.
 - **Less memory.** Pages you haven't used for 30 minutes are unloaded. Pages that play media or contain typed text stay loaded.
 - **Hardware acceleration.** Pages are drawn and videos decoded on the graphics card, when its driver supports it. NVIDIA cards need `nvidia-vaapi-driver` for videos.
 - **Downloads and permission prompts** in the same style as the rest.
@@ -80,7 +81,7 @@ Chromium's main pages are replaced by lighter ones. They show and change the sam
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>T</kbd> | Reopen the last closed tab |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>N</kbd> | New private window |
 | <kbd>Ctrl</kbd> <kbd>Tab</kbd> / <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Tab</kbd> | Next or previous tab |
-| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Page Up</kbd> / <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Page Down</kbd> | Move the tab up or down, or the focused pinned extension left or right |
+| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Page Up</kbd> / <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Page Down</kbd> | Move the tab up or down, also into and out of groups, or the focused pinned extension left or right |
 | <kbd>Ctrl</kbd> <kbd>M</kbd> | Mute or unmute the tab |
 | <kbd>Ctrl</kbd> <kbd>L</kbd> | Edit the address |
 | <kbd>Ctrl</kbd> <kbd>F</kbd> | Find in the page |

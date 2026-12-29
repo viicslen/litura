@@ -298,6 +298,8 @@ impl Motion {
 #[derive(Clone, Copy)]
 struct Theme {
     frame: u32,
+    /// Behind the top bar and the page.
+    sheet: u32,
     /// What floats over the page.
     card: u32,
     card_outline: u32,
@@ -1719,19 +1721,24 @@ fn full_screen_changed() {
 
 /// The parts of the window from left to right. Alone, the page reaches its edges.
 fn arrange(ui: &Ui, bare: bool) {
+    let raised = settings::current().raised && !bare;
     let layout = Panel::from(&ui.window).set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
-        inside_border_insets: Insets { bottom: if bare { 0 } else { GAP }, ..Default::default() },
+        inside_border_insets: Insets { bottom: if bare || raised { 0 } else { GAP }, ..Default::default() },
         cross_axis_alignment: AxisAlignment::STRETCH,
         ..Default::default()
     }));
     if let Some(layout) = layout {
         layout.set_flex_for_view(Some(&mut View::from(&ui.main)), 1);
     }
-    let line = !bare as i32;
-    for frame in [&ui.page_frame, &ui.panel_frame] {
-        frame.set_insets(Some(&Insets { top: line, left: line, bottom: line, right: line }));
-    }
+    let even = |inset: i32| Insets { top: inset, left: inset, bottom: inset, right: inset };
+    let (line, sheet_line) = (!bare as i32, raised as i32);
+    ui.panel_frame.set_insets(Some(&even(line)));
+    ui.main.set_insets(Some(&even(sheet_line)));
+    ui.page_frame.set_insets(Some(&Insets { top: line, ..even(line - sheet_line) }));
+    // The line above must not push the buttons out of line with those beside the sheet.
+    let side = if raised { GAP } else { 0 };
+    ui.toolbar.set_insets(Some(&Insets { top: -sheet_line, left: side, right: side, bottom: 0 }));
 }
 
 fn escape() {
@@ -2899,6 +2906,9 @@ fn run(action: Action) {
             settings::choose(choice);
             SHELL.with_borrow(Shell::save_settings);
             handlers::apply_appearance();
+            if let Some((shell, ui)) = snapshot() {
+                arrange(&ui, shell.bare);
+            }
             render();
         }
         Action::OpenChromePage(url) => open_url(url.into()),
@@ -3001,12 +3011,13 @@ fn theme(ui: &Ui) -> Theme {
     let color = |id: cef_color_id_t| ui.sidebar.theme_color(id as i32);
     let foreground = color(cef_color_id_t::CEF_ColorPrimaryForeground);
     // Tinted, so that pages stand out from it.
-    let mut frame = mix(color(cef_color_id_t::CEF_ColorPrimaryBackground), foreground, 0.06);
-    if private::is_on() {
-        frame = mix(frame, 0xFF7C_4DDB, 0.25);
-    }
+    let frame = mix(color(cef_color_id_t::CEF_ColorPrimaryBackground), foreground, 0.06);
+    let sheet = if settings::current().raised { color(cef_color_id_t::CEF_ColorToolbar) } else { frame };
+    let [frame, sheet] =
+        [frame, sheet].map(|color| if private::is_on() { mix(color, 0xFF7C_4DDB, 0.25) } else { color });
     Theme {
         frame,
+        sheet,
         card: mix(frame, foreground, 0.04),
         card_outline: mix(frame, foreground, 0.2),
         foreground,
@@ -3120,14 +3131,17 @@ fn render() {
         button.set_background_color(0);
     }
     if let Some(cover) = ui.cover.contents_view() {
-        cover.set_background_color(theme.frame);
+        cover.set_background_color(theme.sheet);
     }
-    for (frame, pages, corners, around) in [
-        (&ui.page_frame, &ui.pages, &ui.page_corners, theme.frame),
-        (&ui.panel_frame, &ui.panel_pages, &ui.panel_corners, around_app(&shell, theme)),
+    ui.main.set_background_color(theme.card_outline);
+    ui.toolbar.set_background_color(theme.sheet);
+    let around_app = around_app(&shell, theme);
+    for (frame, pages, corners, behind, around) in [
+        (&ui.page_frame, &ui.pages, &ui.page_corners, theme.sheet, theme.frame),
+        (&ui.panel_frame, &ui.panel_pages, &ui.panel_corners, around_app, around_app),
     ] {
         frame.set_background_color(theme.card_outline);
-        pages.set_background_color(around);
+        pages.set_background_color(behind);
         corners.draw(around, theme.card_outline);
     }
     let close_glyphs = shell.tabs.iter().map(|tab| (&tab.close, paint::CLOSE));
@@ -3231,8 +3245,8 @@ fn render() {
     }
     ui.panel_slot.set_visible(panel_takes_space as _);
     ui.rail.set_visible(rail_visible as _);
-    for gap in &ui.rail_gaps {
-        gap.set_visible((!rail_visible && !shell.bare) as _);
+    for (gap, used) in ui.rail_gaps.iter().zip([true, !settings::current().raised]) {
+        gap.set_visible((used && !rail_visible && !shell.bare) as _);
     }
     ui.panel_shape.view.set_visible(!shell.pinned.panel as _);
     for app in &shell.apps {
@@ -3473,7 +3487,8 @@ fn place(shell: &Shell, ui: &Ui) {
     ui.grips[Side::Tabs as usize].place(tabs_grip, height, behind);
     ui.grips[Side::Panel as usize].place(panel_open.then_some(x + 1), height, around_app(shell, theme));
 
-    ui.page_corners.place(&ui.page_frame, &window, !shell.bare, window.width);
+    let rounded = if settings::current().raised { &ui.main } else { &ui.page_frame };
+    ui.page_corners.place(rounded, &window, !shell.bare, window.width);
     ui.panel_corners.place(&ui.panel_frame, &window, shell.panel_visible() && !shell.bare, rail);
 
     let hidden = between(BAR_WIDTH, 0, shell.rail_slide.value);
@@ -4084,6 +4099,7 @@ fn build(window: &Window) -> Ui {
         add_app,
     };
     uncover(&ui);
+    arrange(&ui, false);
     ui
 }
 

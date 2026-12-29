@@ -392,6 +392,7 @@ wrap_load_handler! {
             let Some(browser) = browser.filter(|_| frame.is_some_and(|frame| frame.is_main() != 0)) else { return };
             internal::page_loaded(browser);
             saving::page_loaded(browser, status);
+            shell::page_loaded(browser);
             if let Some((page, _)) = pages::shown(browser) {
                 shell::own_page_loaded(browser, page);
             }

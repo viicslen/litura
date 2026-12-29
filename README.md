@@ -34,7 +34,7 @@ Pages from your history come first, then searches from Google, DuckDuckGo, Brave
 </table>
 
 - **Web apps in a side panel.** Claude, ChatGPT, Gemini and NixOS package search are there from the start, and you can add any site. The panel sits beside the page or floats over it.
-- **Extensions.** Chrome extensions run, including ad blockers such as uBlock Origin Lite. The puzzle button in the top bar opens their popups. You can pin the ones you use most beside it.
+- **Extensions.** Chrome extensions run, including ad blockers such as uBlock Origin Lite. The puzzle button in the top bar opens their popups. You can pin the ones you use most beside it and drag them into order. A pin shows the extension's badge, such as a count.
 - **Bookmarks.** The star saves a page, and suggestions show it first. You can import bookmarks from another browser.
 - **Passwords.** Litura offers to save them after you sign in, and fills one in when you pick the account.
 - **Private windows.** Litura forgets what you do in one. The data stays in memory until you close it, and only downloaded files remain.
@@ -79,7 +79,7 @@ Chromium's main pages are replaced by lighter ones. They show and change the sam
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>T</kbd> | Reopen the last closed tab |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>N</kbd> | New private window |
 | <kbd>Ctrl</kbd> <kbd>Tab</kbd> / <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Tab</kbd> | Next or previous tab |
-| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Page Up</kbd> / <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Page Down</kbd> | Move the tab up or down |
+| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Page Up</kbd> / <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Page Down</kbd> | Move the tab up or down, or the focused pinned extension left or right |
 | <kbd>Ctrl</kbd> <kbd>M</kbd> | Mute or unmute the tab |
 | <kbd>Ctrl</kbd> <kbd>L</kbd> | Edit the address |
 | <kbd>Ctrl</kbd> <kbd>F</kbd> | Find in the page |
@@ -164,6 +164,7 @@ To open a page at the start, add its address: `target/release/litura https://exa
 
 - **Security fixes can arrive late.** A new Chromium has to pass through CEF, the `cef` crate and Devolutions first, and then you merge the update.
 - **Some extensions can't change pages.** Those without a popup that ask for access only when you click them (`activeTab`) don't get it.
+- **Badges aren't live.** A pinned extension's badge updates when a page loads, when you switch tabs and when a popup closes.
 - **Saved passwords can show up on related sites.** Chromium also suggests them on other subdomains of the same site. Nothing is filled in until you pick it.
 - **Litura doesn't offer to save passwords** in frames, or on sites without HTTPS.
 - **Websites can't get your location**, because Chromium needs a Google key to find it.

@@ -12,7 +12,7 @@ use crate::{
     shell,
 };
 use cef::*;
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::HashMap};
 
 /// The limits that Chromium has as well.
 const SMALLEST: Size = Size { width: 25, height: 25 };
@@ -26,7 +26,7 @@ pub struct Extension {
     pub id: String,
     pub name: String,
     pub icon: Vec<u8>,
-    pub badge: String,
+    pub on: bool,
 }
 
 /// The tab that an extension is supposed to see.
@@ -35,17 +35,27 @@ pub struct Target {
     /// How many of our pages are older than this one, or nothing if extensions see it anyway.
     older: Option<usize>,
     url: String,
+    browser: i32,
+}
+
+thread_local! {
+    /// What Chromium calls our pages, by their own ids. Finding one takes hundreds of questions, and it never changes.
+    /// Only has those whose address was compared, because the others are a guess.
+    static TAB_IDS: RefCell<HashMap<i32, i32>> = RefCell::default();
 }
 
 impl Target {
     pub fn new(browser: &Browser, url: &str) -> Self {
-        Self { older: handlers::older_pages(browser), url: url.into() }
+        Self { older: handlers::older_pages(browser), url: url.into(), browser: browser.identifier() }
     }
 
     /// Finds the tab's id, which CEF doesn't tell. Both kinds of ids count up, so the tab has the same place in both.
     /// The address is only known to extensions that may see it, and then it has to match.
     fn find_script(&self) -> String {
         let Some(older) = self.older else { return "null".into() };
+        if let Some(id) = TAB_IDS.with_borrow(|ids| ids.get(&self.browser).copied()) {
+            return id.to_string();
+        }
         format!(
             "(await (async (older, address) => {{
                 const first = Math.min(...(await chrome.tabs.query({{}})).map(tab => tab.id));
@@ -72,11 +82,12 @@ fn is_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|letter| matches!(letter, b'a'..=b'p'))
 }
 
-/// Those that are turned on, or nothing if Chromium didn't answer.
+/// All that are installed, or nothing if Chromium didn't answer.
 pub fn list(then: impl FnOnce(Option<Vec<Extension>>) + 'static) {
     let script = "JSON.stringify((await chrome.developerPrivate.getExtensionsInfo())
-        .filter(({state, type}) => state === 'ENABLED' && type === 'EXTENSION')
-        .map(({id, name, iconUrl}) => ({id, name, icon: iconUrl.split('data:image/png;base64,')[1] ?? ''}))
+        .filter(({type}) => type === 'EXTENSION')
+        .map(({id, name, iconUrl, state}) =>
+            ({id, name, icon: iconUrl.split('data:image/png;base64,')[1] ?? '', on: state === 'ENABLED'}))
         .sort((a, b) => a.name.localeCompare(b.name)))";
     internal::ask("chrome://extensions/", script.into(), |answer| {
         then(answer.ok().map(|json| read_list(&json)));
@@ -95,7 +106,8 @@ fn read_list(json: &str) -> Vec<Extension> {
             icon.resize(data.size(), 0);
             data.data(Some(&mut icon), 0);
         }
-        Some(Extension { id: text("id").to_string(), name: text("name").to_string(), icon, badge: String::new() })
+        let on = entry.bool(Some(&"on".into())) != 0;
+        Some(Extension { id: text("id").to_string(), name: text("name").to_string(), icon, on })
     });
     entries.filter(|extension| is_id(&extension.id)).collect()
 }
@@ -105,11 +117,20 @@ pub fn ask_badge(id: &str, target: &Target, then: impl FnOnce(String) + 'static)
     let script = format!(
         "const tabId = {} ?? undefined; const text = await chrome.action?.getBadgeText({{tabId}}) ?? '';
          // Chromium answers with such a placeholder when it counts blocked requests itself.
-         text.startsWith('<<') ? '' : text",
+         const known = tabId && (await chrome.tabs.get(tabId)).url;
+         `${{known ? tabId : ''}} ${{text.startsWith('<<') ? '' : text}}`",
         target.find_script()
     );
     // Any file of the extension will do, and this one runs nothing.
-    internal::ask(&page(id, "manifest.json"), script, |answer| then(answer.unwrap_or_default()));
+    let browser = target.browser;
+    internal::ask(&page(id, "manifest.json"), script, move |answer| {
+        let answer = answer.unwrap_or_default();
+        let (tab, badge) = answer.split_once(' ').unwrap_or_default();
+        if let Ok(tab) = tab.parse() {
+            TAB_IDS.with_borrow_mut(|ids| ids.insert(browser, tab));
+        }
+        then(badge.into());
+    });
 }
 
 /// The one popup that is open or about to open.
@@ -525,8 +546,10 @@ mod tests {
 
     #[test]
     fn addresses_stay_inside_the_script() {
-        let target = Target { older: Some(2), url: "https://a.example/\"));alert(1);((\"".into() };
+        let target = Target { older: Some(2), url: "https://a.example/\"));alert(1);((\"".into(), browser: 1 };
         assert!(target.find_script().ends_with(r#"})(2, "https://a.example/\"));alert(1);((\""))"#));
         assert_eq!(Target::default().find_script(), "null");
+        TAB_IDS.with_borrow_mut(|ids| ids.insert(1, 73));
+        assert_eq!(target.find_script(), "73");
     }
 }

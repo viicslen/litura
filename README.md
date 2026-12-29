@@ -12,7 +12,7 @@ Chromium's engine, a native interface written in Rust, and only the features tha
 
 <img src="docs/main-dark.webp" alt="Litura with tabs on the left, a Wikipedia article in the middle and NixOS package search in the side panel" width="100%">
 
-[Features](#features) · [Pages](#its-own-pages) · [Shortcuts](#shortcuts) · [Build](#build-and-run) · [Limits](#limits)
+[Features](#features) · [Pages](#its-own-pages) · [Shortcuts](#shortcuts) · [Install](#install) · [Updates](#updates) · [Build](#build-and-run) · [Limits](#limits)
 
 </div>
 
@@ -34,7 +34,11 @@ Pages from your history come first, then searches from Google, DuckDuckGo, Brave
 </table>
 
 - **Web apps in a side panel.** Claude, ChatGPT, Gemini and NixOS package search are there from the start, and you can add any site. The panel sits beside the page or floats over it.
-- **Extensions.** Chrome extensions run, including ad blockers such as uBlock Origin Lite.
+- **Extensions.** Chrome extensions run, including ad blockers such as uBlock Origin Lite. The puzzle button in the top bar opens their popups.
+- **Bookmarks.** The star saves a page, and suggestions show it first. You can import bookmarks from another browser.
+- **Passwords.** Litura offers to save them after you sign in, and fills one in when you pick the account.
+- **Private windows.** Litura forgets what you do in one. The data stays in memory until you close it, and only downloaded files remain.
+- **Tabs that come back.** Litura opens with the tabs you had, and loads each one when you select it. Drag tabs to sort them, and mute the ones that play sound.
 - **Less memory.** Pages you haven't used for 30 minutes are unloaded. Pages that play media or contain typed text stay loaded.
 - **Downloads and permission prompts** in the same style as the rest.
 - **Light and dark**, following the system or fixed.
@@ -60,6 +64,7 @@ Chromium's main pages are replaced by lighter ones. They show and change the sam
 | History | `litura://history` |
 | Downloads | `litura://downloads` |
 | Extensions | `litura://extensions` |
+| Bookmarks | `litura://bookmarks` |
 | Clear Browsing Data | `litura://clear-data` |
 | Passwords | `litura://passwords` |
 | Site Permissions | `litura://permissions` |
@@ -70,31 +75,96 @@ Chromium's main pages are replaced by lighter ones. They show and change the sam
 | --- | --- |
 | <kbd>Ctrl</kbd> <kbd>T</kbd> | New tab |
 | <kbd>Ctrl</kbd> <kbd>W</kbd> | Close the tab |
+| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>T</kbd> | Reopen the last closed tab |
+| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>N</kbd> | New private window |
 | <kbd>Ctrl</kbd> <kbd>Tab</kbd> / <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Tab</kbd> | Next or previous tab |
+| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Page Up</kbd> / <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Page Down</kbd> | Move the tab up or down |
+| <kbd>Ctrl</kbd> <kbd>M</kbd> | Mute or unmute the tab |
 | <kbd>Ctrl</kbd> <kbd>L</kbd> | Edit the address |
+| <kbd>Ctrl</kbd> <kbd>F</kbd> | Find in the page |
+| <kbd>Ctrl</kbd> <kbd>+</kbd> / <kbd>Ctrl</kbd> <kbd>-</kbd> / <kbd>Ctrl</kbd> <kbd>0</kbd> | Zoom in, out or back to 100% |
+| <kbd>Ctrl</kbd> <kbd>D</kbd> | Add or remove a bookmark |
+| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>O</kbd> | Bookmarks |
 | <kbd>Ctrl</kbd> <kbd>H</kbd> | Recent history |
 | <kbd>Ctrl</kbd> <kbd>J</kbd> | Downloads |
 | <kbd>Ctrl</kbd> <kbd>,</kbd> | Settings |
 | <kbd>Ctrl</kbd> <kbd>R</kbd> or <kbd>F5</kbd> | Reload |
 | <kbd>Alt</kbd> <kbd>←</kbd> / <kbd>Alt</kbd> <kbd>→</kbd> | Back or forward |
+| <kbd>F11</kbd> | Full screen |
+| <kbd>Ctrl</kbd> <kbd>P</kbd> | Print |
+| <kbd>F12</kbd> or <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>I</kbd> | Developer tools |
+
+## Install
+
+Litura is a Nix package for Linux on x86-64. The repository is private, so Nix needs a GitHub token in `access-tokens`, or your SSH key with the address `git+ssh://git@github.com/viicslen/litura`.
+
+Add it to the inputs of your NixOS or Home Manager flake:
+
+```nix
+litura = {
+  url = "github:viicslen/litura";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+```
+
+Then install it in Home Manager and make it the default browser. `inputs` has to be in `extraSpecialArgs`.
+
+```nix
+{ inputs, lib, ... }:
+{
+  home.packages = [ inputs.litura.packages.x86_64-linux.default ];
+
+  xdg.mimeApps = {
+    enable = true;
+    defaultApplications = lib.genAttrs
+      [ "x-scheme-handler/http" "x-scheme-handler/https" "text/html" "application/xhtml+xml" ]
+      (_: "litura.desktop");
+  };
+}
+```
+
+On NixOS without Home Manager, use `environment.systemPackages` and `xdg.mime` with the same values. To try Litura without installing it, run `nix run github:viicslen/litura`.
+
+Your data is stored in `~/.local/share/litura`.
+
+### The engine
+
+The engine is [Devolutions' build of CEF](https://github.com/Devolutions/cef-distro), because the official one can't play H.264 and AAC. It's somewhat slower at page layout (20 to 27% in our tests). To use the official one, install this package instead:
+
+```nix
+let litura = inputs.litura.packages.x86_64-linux.default;
+in litura.override { engine = litura.engines.official; }
+```
+
+## Updates
+
+```sh
+nix run .#update
+```
+
+This raises Chromium to the newest stable version that has both a `cef` crate and an engine from Devolutions. It checks the engine's signature, builds the package, and runs Clippy and the tests. If a step fails, nothing changes. It needs a signed-in `gh`, and it warns you when a newer Chromium is out that can't be used yet.
+
+Every Monday, a [GitHub workflow](.github/workflows/update.yml) does the same and opens a pull request. Before you merge it, try the browser's own pages, as [`AGENTS.md`](AGENTS.md) asks. Then run `nix flake update litura` in your own configuration and rebuild it.
+
+The workflow needs one setting of the repository: under **Settings > Actions > General**, turn on **Allow GitHub Actions to create and approve pull requests**. The run fails, and GitHub notifies you, when a newer official engine is ready but the one from Devolutions isn't.
 
 ## Build and run
 
-You need [Nix](https://nixos.org/download/) with flakes enabled. The dev shell brings everything else.
+You need [Nix](https://nixos.org/download/) with flakes enabled. The dev shell brings everything else, including the engine.
 
 ```sh
 nix develop -c cargo build --release
 nix develop -c target/release/litura
 ```
 
-The first build downloads Chromium's engine, and the build folder takes about 4 GB.
-
-To open a page at the start, add `--url=https://example.com`. Your data is stored in `~/.local/share/litura`.
+To open a page at the start, add its address: `target/release/litura https://example.com`.
 
 ## Limits
 
-- **Updates are manual.** Security fixes for Chromium arrive only when you raise the `cef` version in `Cargo.toml` and build again.
-- **Passwords aren't saved or filled in on websites.** The Passwords page is a list you manage yourself.
+- **Security fixes can arrive late.** A new Chromium has to pass through CEF, the `cef` crate and Devolutions first, and then you merge the update.
+- **Some extensions can't change pages.** Those without a popup that ask for access only when you click them (`activeTab`) don't get it.
+- **Saved passwords can show up on related sites.** Chromium also suggests them on other subdomains of the same site. Nothing is filled in until you pick it.
+- **Litura doesn't offer to save passwords** in frames, or on sites without HTTPS.
 - **Websites can't get your location**, because Chromium needs a Google key to find it.
 
 ## How it's built
@@ -108,5 +178,10 @@ The interface is made of CEF's native views, so there's no web page behind the t
 | [`src/internal.rs`](src/internal.rs) | Asks Chromium for what only it knows |
 | [`src/settings.rs`](src/settings.rs) | Every setting and its default |
 | [`src/unloading.rs`](src/unloading.rs) | Frees the memory of idle pages |
+| [`src/questions.rs`](src/questions.rs) | Messages of websites, sign-ins and certificate warnings |
+| [`src/extensions.rs`](src/extensions.rs) | The popups of extensions |
+| [`src/private.rs`](src/private.rs) | Private windows |
+| [`src/saving.rs`](src/saving.rs) | Offers to save passwords |
+| [`packaging/`](packaging) | The Nix package, its launcher entry and the engine's address |
 
 Before you change anything, read [`AGENTS.md`](AGENTS.md). It covers the settings review and the safety rules for the pages. Run the tests with `nix develop -c cargo test`.

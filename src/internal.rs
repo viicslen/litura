@@ -21,6 +21,8 @@ struct Worker {
     observer: Option<Registration>,
     /// The address that finished loading, or nothing while one loads.
     loaded: String,
+    /// The address that is on its way, so that more questions don't start it over.
+    loading: String,
     /// Where the user's tab was, if it shows the page that is needed here.
     borrowed_from: Option<String>,
     waiting: VecDeque<Question>,
@@ -63,9 +65,29 @@ pub fn page_loaded(browser: &Browser) {
     if shell::is_chrome_browser(browser)
         && let Some(frame) = browser.main_frame()
     {
-        WORKER.with_borrow_mut(|worker| worker.loaded = CefString::from(&frame.url()).to_string());
+        WORKER.with_borrow_mut(|worker| {
+            worker.loaded = CefString::from(&frame.url()).to_string();
+            worker.loading.clear();
+        });
         advance();
     }
+}
+
+/// Ends the question that needed the page, which would otherwise load over and over. Returns whether there was one.
+pub fn page_failed(browser: &Browser, url: &str) -> bool {
+    let question = WORKER.with_borrow_mut(|worker| {
+        let waits = worker.asked.is_none() && worker.waiting.front().is_some_and(|front| url.starts_with(&front.page));
+        let question = worker.waiting.pop_front_if(|_| waits && shell::is_chrome_browser(browser))?;
+        worker.loading.clear();
+        Some(question)
+    });
+    let failed = question.is_some();
+    if let Some(question) = question {
+        (question.then)(Err(format!("{url} did not load")));
+        advance();
+        shell::rest_chrome();
+    }
+    failed
 }
 
 enum Step {
@@ -75,7 +97,7 @@ enum Step {
 
 fn advance() {
     let Some(browser) = shell::chrome_browser() else { return };
-    let (Some(host), Some(frame)) = (browser.host(), browser.main_frame()) else { return };
+    let Some(host) = browser.host() else { return };
     if WORKER.with_borrow(|worker| worker.observer.is_none()) {
         let observer = host.add_dev_tools_message_observer(Some(&mut Answers::new()));
         WORKER.with_borrow_mut(|worker| worker.observer = observer);
@@ -89,6 +111,10 @@ fn advance() {
             return worker.borrowed_from.take().map(Step::Load);
         };
         if !worker.loaded.starts_with(page.as_str()) {
+            if worker.loading == *page {
+                return None;
+            }
+            worker.loading = page.clone();
             worker.borrowed_from = worker.borrowed_from.take().or(users);
             return Some(Step::Load(page.clone()));
         }
@@ -98,7 +124,7 @@ fn advance() {
     });
     match next {
         None => {}
-        Some(Step::Load(url)) => frame.load_url(Some(&url.as_str().into())),
+        Some(Step::Load(url)) => load(&browser, &url),
         Some(Step::Ask(id, script)) => {
             let Some(mut params) = dictionary_value_create() else { return };
             params.set_string(Some(&"expression".into()), Some(&script.as_str().into()));
@@ -108,6 +134,15 @@ fn advance() {
             host.execute_dev_tools_method(id, Some(&"Runtime.evaluate".into()), Some(&mut params));
         }
     }
+}
+
+/// Loads a page without focusing it, which `load_url` does with pages of Chromium's own kind, even hidden ones.
+pub fn load(browser: &Browser, url: &str) {
+    let id = WORKER.with_borrow_mut(|worker| {
+        worker.last_id += 1;
+        worker.last_id
+    });
+    send(browser, &format!(r#"{{"id":{id},"method":"Page.navigate","params":{{"url":{}}}}}"#, json(url)));
 }
 
 /// Sends a command of the DevTools protocol. It runs even if nobody waits for the answer.

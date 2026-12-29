@@ -382,8 +382,10 @@ wrap_load_handler! {
     struct PageLoad;
 
     impl LoadHandler {
-        fn on_loading_state_change(&self, _browser: Option<&mut Browser>, _loading: i32, _back: i32, _forward: i32) {
-            shell::navigation_changed();
+        fn on_loading_state_change(&self, browser: Option<&mut Browser>, _loading: i32, _back: i32, _forward: i32) {
+            if !browser.is_some_and(|browser| shell::is_unlisted_chrome(browser)) {
+                shell::navigation_changed();
+            }
         }
 
         fn on_load_end(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, status: i32) {
@@ -413,8 +415,11 @@ wrap_load_handler! {
             // Stopped loads and downloads report as aborted.
             let aborted = error_code == Errorcode::from(sys::cef_errorcode_t::ERR_ABORTED);
             if let Some(frame) = frame && frame.is_main() != 0 && !aborted {
-                // So that a reload tries the address that failed, not the one before it.
                 if let Some(browser) = browser {
+                    if internal::page_failed(browser, &text(failed_url)) {
+                        return;
+                    }
+                    // So that a reload tries the address that failed, not the one before it.
                     shell::page_url(browser, text(failed_url));
                 }
                 show_error(

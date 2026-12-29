@@ -1164,6 +1164,11 @@ pub fn is_chrome_browser(browser: &Browser) -> bool {
     chrome_browser().is_some_and(|own| own.identifier() == browser.identifier())
 }
 
+/// Whether it's Chromium's page while no tab shows it. Nothing in the window depends on it then.
+pub fn is_unlisted_chrome(browser: &Browser) -> bool {
+    is_chrome_browser(browser) && chrome_tab_url().is_none()
+}
+
 pub fn take_focus_back() {
     later(Action::TakeFocusBack, 0);
 }
@@ -1172,8 +1177,11 @@ pub fn take_focus_back() {
 pub fn rest_chrome() {
     let Some((shell, ui)) = snapshot() else { return };
     let needed = |tab: &Tab| tab.page.is_chrome() || pages::Page::at(&tab.page.url).is_some();
-    if internal::is_done() && !shell.tabs.iter().any(needed) {
-        load_chrome(&ui.chrome, BLANK);
+    if internal::is_done()
+        && !shell.tabs.iter().any(needed)
+        && let Some(browser) = ui.chrome.browser()
+    {
+        internal::load(&browser, BLANK);
     }
 }
 
@@ -1467,7 +1475,9 @@ pub fn page_left(browser: &Browser) {
             later(Action::CloseFind, 0);
         }
     });
-    later(Action::Render, 0);
+    if !is_unlisted_chrome(browser) {
+        later(Action::Render, 0);
+    }
 }
 
 pub fn page_closed(browser: &Browser) {
@@ -1697,6 +1707,9 @@ pub fn page_url(browser: &Browser, url: String) {
         }
     });
     rest_chrome();
+    if is_unlisted_chrome(browser) {
+        return;
+    }
     render();
     let editing = SHELL.with_borrow(|shell| shell.ui.as_ref().is_some_and(|ui| ui.address.has_focus() != 0));
     if !editing {
@@ -1705,10 +1718,11 @@ pub fn page_url(browser: &Browser, url: String) {
 }
 
 pub fn page_title(browser: &Browser, title: String) {
+    if is_unlisted_chrome(browser) {
+        return;
+    }
     let known = update(|shell| {
-        shell.page_mut(browser).map(|page| page.title = title.clone()).is_some()
-            || shell.is_parked(browser)
-            || shell.ui.as_ref().is_some_and(|ui| shows(&ui.chrome, browser))
+        shell.page_mut(browser).map(|page| page.title = title.clone()).is_some() || shell.is_parked(browser)
     });
     if known {
         render();
@@ -2700,7 +2714,10 @@ fn run(action: Action) {
             }
         }
         Action::SelectAddress => {
-            if let Some((_, ui)) = snapshot() {
+            // Keys that came in since the focus did are already in the field, and the next one would replace them.
+            if let Some((shell, ui)) = snapshot()
+                && CefString::from(&ui.address.text()).to_string() == shell.address_text
+            {
                 ui.address.select_all(0);
             }
         }

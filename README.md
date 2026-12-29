@@ -39,8 +39,9 @@ Pages from your history come first, then searches from Google, DuckDuckGo, Brave
 - **Passwords.** Litura offers to save them after you sign in, and fills one in when you pick the account.
 - **Private windows.** Litura forgets what you do in one. The data stays in memory until you close it, and only downloaded files remain.
 - **Tabs that come back.** Litura opens with the tabs you had, and loads each one when you select it. Drag tabs to sort them, and mute the ones that play sound.
-- **Tab groups.** The folder button above the tabs starts a group with the selected tabs. Select more with <kbd>Ctrl</kbd> or <kbd>Shift</kbd> and a click, and the ⋯ button groups or closes them. Drag tabs onto a group to add them, and select its name to collapse it. The pencil changes its name and color. Litura can also group tabs by website, which you choose in the settings.
+- **Tab groups.** The folder button above the tabs starts a group with the selected tabs. Select more with <kbd>Ctrl</kbd> or <kbd>Shift</kbd> and a click, and the ⋯ button groups, tiles or closes them. Drag tabs onto a group to add them, and select its name to collapse it. The pencil changes its name and color. Litura can also group tabs by website, which you choose in the settings.
 - **Less memory.** Pages you haven't used for 30 minutes are unloaded. Pages that play media or contain typed text stay loaded.
+- **Tiled tabs.** Up to four tabs show side by side or below each other. Select them, open the ⋯ menu and choose **Tile Tabs**. You can also drag a tab onto the page, to the place where it should show, or right-click a link and open it in a new tile. Tiled tabs share a box in the tab list, like a group. Drag tabs into or out of it, or use the button in its header to stop tiling. Drag the edge between tiles to resize them, and use the button in the top bar to stack them. Tiles come back together after a restart.
 - **Hardware acceleration.** Pages are drawn and videos decoded on the graphics card, when its driver supports it. NVIDIA cards need `nvidia-vaapi-driver` for videos.
 - **Downloads and permission prompts** in the same style as the rest.
 - **Light and dark**, following the system or fixed.
@@ -82,6 +83,8 @@ Chromium's main pages are replaced by lighter ones. They show and change the sam
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>N</kbd> | New private window |
 | <kbd>Ctrl</kbd> <kbd>Tab</kbd> / <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Tab</kbd> | Next or previous tab |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Page Up</kbd> / <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Page Down</kbd> | Move the tab up or down, also into and out of groups, or the focused pinned extension left or right |
+| <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>T</kbd> | Tile the selected tabs, or the tab with the last one you used. Pressed on a tile, it stops tiling it |
+| <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>S</kbd> | Stack the tiles, or show them side by side |
 | <kbd>Ctrl</kbd> <kbd>M</kbd> | Mute or unmute the tab |
 | <kbd>Ctrl</kbd> <kbd>L</kbd> | Edit the address |
 | <kbd>Ctrl</kbd> <kbd>F</kbd> | Find in the page |

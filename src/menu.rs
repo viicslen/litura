@@ -12,6 +12,7 @@ const COPY_MEDIA: i32 = OPEN_LINK + 5;
 const SEARCH: i32 = OPEN_LINK + 6;
 const SOURCE: i32 = OPEN_LINK + 7;
 const INSPECT: i32 = OPEN_LINK + 8;
+const TILE_LINK: i32 = OPEN_LINK + 9;
 
 const EDITING: [(cef::sys::cef_menu_id_t, &str); 9] = [
     (MENU_ID_UNDO, "Undo"),
@@ -73,6 +74,8 @@ wrap_context_menu_handler! {
             if !link.is_empty() {
                 if address::is_web(&link) {
                     add(OPEN_LINK, "Open Link in New Tab");
+                    add(TILE_LINK, "Open Link in New Tile");
+                    model.set_enabled(TILE_LINK, shell::can_tile() as _);
                     add(SAVE_LINK, "Save Link As…");
                 }
                 add(COPY_LINK, "Copy Link");
@@ -131,6 +134,7 @@ wrap_context_menu_handler! {
             let (link, media) = (text(params.link_url()), text(params.source_url()));
             match command_id {
                 OPEN_LINK => shell::open_tab(&link, false),
+                TILE_LINK => shell::open_tile(&link),
                 COPY_LINK => shell::copy(&text(params.unfiltered_link_url())),
                 SAVE_LINK => downloads::save_as(browser, &link),
                 OPEN_MEDIA => shell::open_tab(&media, false),

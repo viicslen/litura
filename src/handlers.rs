@@ -328,15 +328,22 @@ wrap_focus_handler! {
     struct PageFocus;
 
     impl FocusHandler {
-        /// Chromium's page takes the focus when it loads, even while it's hidden and only answers questions.
-        fn on_set_focus(&self, browser: Option<&mut Browser>, _source: FocusSource) -> i32 {
-            browser.is_some_and(|browser| shell::is_hidden_chrome(browser)) as _
+        /// Chromium's page takes the focus when it loads, even while it's hidden and only answers questions. A page
+        /// that loads beside the active one would take it too.
+        fn on_set_focus(&self, browser: Option<&mut Browser>, source: FocusSource) -> i32 {
+            browser.is_some_and(|browser| {
+                shell::is_hidden_chrome(browser)
+                    || source == FocusSource::NAVIGATION && shell::tab_beside(browser).is_some()
+            }) as _
         }
 
         /// It also takes it when the window becomes active, and then nothing asks first.
         fn on_got_focus(&self, browser: Option<&mut Browser>) {
-            if browser.is_some_and(|browser| shell::is_hidden_chrome(browser)) {
+            let Some(browser) = browser else { return };
+            if shell::is_hidden_chrome(browser) {
                 shell::take_focus_back();
+            } else {
+                shell::page_focused(browser);
             }
         }
     }

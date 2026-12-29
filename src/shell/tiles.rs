@@ -89,7 +89,7 @@ impl Shell {
     }
 
     /// Counts hidden tiles too, because a page that fills the screen hides the others.
-    fn can_tile(&self) -> bool {
+    pub fn can_tile(&self) -> bool {
         let tiling = self.active_tab().and_then(|tab| tab.tiling);
         tiling.is_none_or(|tiling| self.tiled(tiling.id).count() < TILES)
     }
@@ -178,6 +178,13 @@ pub fn toggle_active() {
             shell.add_tile(id);
         }
     });
+    super::render();
+    focus_page();
+}
+
+/// Shows a tab beside the active one, and beside those that already share its tiles.
+pub fn tile(id: u32) {
+    update(|shell| shell.add_tile(id));
     super::render();
     focus_page();
 }
@@ -413,7 +420,7 @@ pub fn place(shell: &Shell, ui: &Ui, theme: Theme, window: &Rect) {
         overlay.set_bounds(Some(&Rect { x: pages.x + x, y: pages.y + y, width, height }));
         let is_target = shell.lift.as_ref().is_some_and(|lift| lift.tile == Some(index as usize));
         let (radii, fill) = ((RADIUS, RADIUS), fade(theme.accent, if is_target { 0.45 } else { 0.2 }));
-        shape.draw(Rounded { width, height, pad: (0, 0), radii, open: (false, false), fill, outline: theme.accent });
+        shape.draw(Rounded { width, height, pad: (0, 0), radii, fill, outline: theme.accent });
     }
 
     // The layout skips hidden tiles, but a page that loads in one needs a size.

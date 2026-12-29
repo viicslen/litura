@@ -30,44 +30,20 @@ const COLORS: [(&str, u32); 8] = [
     ("Red", 0xFFEF_4444),
     ("Gray", 0xFF80_8790),
 ];
+/// As in `pages/tabs.html`, like `ROW_HEIGHT`.
 const HEADER_HEIGHT: i32 = 34;
-/// Above the box of a group.
-const BOX_GAP: i32 = 3;
 const SWATCH_HEIGHT: i32 = 28;
 
 /// The row above the tabs of a group.
 #[derive(Clone)]
 pub struct Header {
     pub id: u32,
-    key: Key,
-    pub button: LabelButton,
-    pub row: Row,
-    pub edit: LabelButton,
-    pub edit_pill: Rc<Pill>,
+    pub key: Key,
 }
 
 impl Header {
-    fn new(ui: &Ui, key: Key) -> Self {
-        let id = update(Shell::next_id);
-        let button = button("", "", Action::ToggleGroup(id));
-        align_with_bar_icons(&button);
-        button.set_font_list(Some(&"system-ui, 12px".into()));
-        let (name, action) = match key {
-            Key::Tiles(_) => ("Untile Tabs", Action::Untile(id)),
-            _ => ("Edit Group", Action::EditGroup(id)),
-        };
-        let edit = button_with_name(name, action);
-        remove_tooltip(&edit);
-        let edit_pill = Pill::around(&edit, (6, BOX_GAP + 2));
-        edit_pill.view.set_visible(0);
-        let parts = [(View::from(&button), 1), (View::from(&edit_pill.view), 0)];
-        let row = Row::new(&parts, &[&button, &edit], HEADER_HEIGHT, BOX_GAP + 2);
-        ui.tab_list.add_child_view_at(Some(&mut View::from(&row.pill.view)), 0);
-        Self { id, key, button, row, edit, edit_pill }
-    }
-
-    pub fn pills(&self) -> [&Rc<Pill>; 2] {
-        [&self.row.pill, &self.edit_pill]
+    pub fn edit_action(&self) -> Action {
+        if let Key::Tiles(_) = self.key { Action::Untile(self.id) } else { Action::EditGroup(self.id) }
     }
 
     /// Groups by website have their name and color from the website.
@@ -80,7 +56,7 @@ impl Header {
         if shell.is_collapsed(&self.key) { format!("{name} ({})", self.count(shell)) } else { name.into() }
     }
 
-    fn accessible_name(&self, shell: &Shell) -> String {
+    pub fn accessible_name(&self, shell: &Shell) -> String {
         let count = self.count(shell);
         let tabs = if count == 1 { "tab" } else { "tabs" };
         let state = match self.key {
@@ -95,50 +71,16 @@ impl Header {
         shell.rows().iter().filter(|(_, key)| key.as_ref() == Some(&self.key)).count()
     }
 
-    pub fn render(&self, shell: &Shell, theme: Theme) {
-        self.button.set_accessible_name(Some(&self.accessible_name(shell).as_str().into()));
-        // Muted by the group's color, but dark or light enough to read.
-        let color = mix(shell.group_color(&self.key, theme), theme.foreground, 0.55);
-        self.button.set_enabled_text_colors(color);
+    /// Of the header itself, and of the button at its end.
+    pub fn glyphs(&self, shell: &Shell) -> (Glyph, Glyph) {
         let is_stacked = |tab: &Tab| tab.tiling.is_some_and(|tiling| tiling.stacked);
-        let (icon, edit) = match self.key {
+        match self.key {
             Key::Tiles(id) if shell.tiled(id).any(is_stacked) => (paint::STACKED_TILES, paint::UNTILE),
             Key::Tiles(_) => (paint::TILES, paint::UNTILE),
             _ if shell.is_collapsed(&self.key) => (paint::RIGHT, paint::EDIT),
             _ => (paint::DOWN, paint::EDIT),
-        };
-        self.button.set_image(ButtonState::NORMAL, paint::glyph(icon, color).as_mut());
-        self.edit.set_image(ButtonState::NORMAL, paint::glyph(edit, color).as_mut());
-    }
-}
-
-/// Draws the box around the header and the tabs of each group. Every row shows the part behind it.
-pub fn draw_boxes(shell: &Shell, theme: Theme) {
-    let draw = |row: &Row, color: Option<u32>, open: (bool, bool)| {
-        let Size { width, height } = row.pill.view.size();
-        // Only the header keeps some space above it.
-        let pad = (GAP, if open.0 { 0 } else { BOX_GAP });
-        let (fill, outline) = color.map_or((0, 0), |color| (fade(color, 0.14), fade(color, 0.45)));
-        row.pill.group.set(color);
-        row.back.draw(Rounded { width, height, pad, radii: (RADIUS, RADIUS), open, fill, outline });
-    };
-    let mut tabs = shell.rows().into_iter().peekable();
-    while let Some((tab, key)) = tabs.next() {
-        let Some(header) = shell.headers.iter().find(|header| Some(&header.key) == key.as_ref()) else {
-            draw(&tab.row, None, (false, false));
-            continue;
-        };
-        let mut rows = vec![&header.row, &tab.row];
-        while let Some((tab, _)) = tabs.next_if(|(_, other)| *other == key) {
-            rows.push(&tab.row);
-        }
-        rows.retain(|row| row.height.get() > 0);
-        let color = mix(shell.group_color(&header.key, theme), theme.foreground, 0.1);
-        for (index, row) in rows.iter().enumerate() {
-            draw(row, Some(color), (index > 0, index + 1 < rows.len()));
         }
     }
-    shell.leaving.iter().for_each(|row| draw(row, None, (false, false)));
 }
 
 /// Opens over the header of a group, to name and color it. A card of its own, because the sidebar never takes the
@@ -202,19 +144,21 @@ impl Editor {
             button.set_accessible_name(Some(&name.as_str().into()));
             let size = ICON_SIZE;
             let (radii, outline) = ((size / 2, size / 2), if chosen { theme.foreground } else { color });
-            let dot =
-                Rounded { width: size, height: size, pad: (1, 1), radii, open: (false, false), fill: color, outline };
+            let dot = Rounded { width: size, height: size, pad: (1, 1), radii, fill: color, outline };
             button.set_image(ButtonState::NORMAL, dot.image().as_mut());
         }
     }
 
-    pub fn place(&self, shell: &Shell, theme: Theme, window: &Rect) {
-        let header = shell.headers.iter().find(|header| shell.editing == Some(header.id));
-        let row = header.map(|header| header.row.pill.view.bounds_in_screen()).unwrap_or_default();
-        let y = (row.y - window.y).min(window.height - Self::HEIGHT - GAP);
-        let bounds = Rect { x: row.x - window.x + GAP, y, width: row.width - 2 * GAP, height: Self::HEIGHT };
-        let open = header.is_some() as u8 as f32;
-        let bounds = if header.is_some() { bounds } else { Rect { width: MIN_WIDTHS[0], ..bounds } };
+    pub fn place(&self, shell: &Shell, ui: &Ui, theme: Theme, window: &Rect) {
+        let list = ui.tab_list.bounds();
+        let y = list.y - window.y + shell.edited_y.unwrap_or_default();
+        let bounds = Rect {
+            x: list.x - window.x + GAP,
+            y: y.min(window.height - Self::HEIGHT - GAP),
+            width: shell.fitting_widths(window.width)[0] - 2 * GAP,
+            height: Self::HEIGHT,
+        };
+        let open = (shell.editing.is_some() && shell.edited_y.is_some()) as u8 as f32;
         self.card.place(theme, bounds, Motion { value: open, target: open });
     }
 }
@@ -236,14 +180,14 @@ impl Shell {
     }
 
     /// The tabs in the order of the list, with their groups. Those that the user drags are where they would land.
-    fn rows(&self) -> Vec<(&Tab, Option<Key>)> {
+    pub fn rows(&self) -> Vec<(&Tab, Option<Key>)> {
         let landing = self.lift.as_ref().map(Lift::places).filter(|places| self.has_all(places));
         let places = landing.map_or_else(|| self.places(), <[Place]>::to_vec);
         let tab = |id: u32| self.tabs.iter().find(|tab| tab.id == id);
         places.into_iter().filter_map(|(id, key)| Some((tab(id)?, key))).collect()
     }
 
-    fn is_collapsed(&self, key: &Key) -> bool {
+    pub fn is_collapsed(&self, key: &Key) -> bool {
         match key {
             Key::Made(id) => self.groups.iter().any(|group| group.id == *id && group.collapsed),
             Key::Site(site) => self.collapsed_sites.contains(site),
@@ -251,7 +195,7 @@ impl Shell {
         }
     }
 
-    fn group_color(&self, key: &Key, theme: Theme) -> u32 {
+    pub fn group_color(&self, key: &Key, theme: Theme) -> u32 {
         let index = match key {
             Key::Made(id) => self.groups.iter().find(|group| group.id == *id).map_or(0, |group| group.color),
             Key::Site(site) => site.bytes().fold(0, |sum, byte| sum * 31 % 1009 + byte as usize),
@@ -317,6 +261,18 @@ impl Shell {
         }
     }
 
+    /// The header above a group. A tab that is alone on its website has none.
+    pub fn header_of(&self, key: Option<&Key>) -> Option<&Header> {
+        self.headers.iter().find(|header| Some(&header.key) == key)
+    }
+
+    /// The tabs that have a row. A collapsed group hides the others.
+    pub fn listed(&self) -> Vec<u32> {
+        let key = |key: &Option<Key>| self.header_of(key.as_ref()).map(|header| header.key.clone());
+        let rows = self.rows().into_iter().filter(|(tab, place)| self.shows(tab, key(place).as_ref()));
+        rows.map(|(tab, _)| tab.id).collect()
+    }
+
     /// Whether the tab has a row, even if its group is collapsed.
     fn shows(&self, tab: &Tab, key: Option<&Key>) -> bool {
         let is_lifted = self.lift.as_ref().is_some_and(|lift| lift.header.is_none() && lift.tabs.contains(&tab.id));
@@ -375,7 +331,7 @@ impl Shell {
         found
     }
 
-    fn header(&self, id: u32) -> Option<&Header> {
+    pub fn header(&self, id: u32) -> Option<&Header> {
         self.headers.iter().find(|header| header.id == id)
     }
 }
@@ -536,65 +492,27 @@ fn stepped(mut places: Vec<Place>, at: usize, step: isize, by_site: bool, closed
     places
 }
 
-/// Brings the rows of the sidebar in line with the tabs and their groups.
+/// Brings the headers in line with the tabs. Each keeps its id while its group exists.
 pub fn render() {
-    update(Shell::arrange);
-    let Some((shell, ui)) = snapshot() else {
-        return;
-    };
-    let tabs = shell.rows();
-    let places: Vec<Place> = tabs.iter().map(|(tab, key)| (tab.id, key.clone())).collect();
-    let has_header = |index: usize| match places[index].1 {
-        Some(Key::Made(_) | Key::Tiles(_)) => true,
-        Some(Key::Site(_)) => members(&places, index).len() > 1,
-        None => false,
-    };
-    let mut hidden = Vec::new();
-    let mut old = shell.headers.clone();
-    let mut headers: Vec<Header> = Vec::new();
-    let mut rows = Vec::new();
-    for (index, (tab, key)) in tabs.iter().enumerate() {
-        let key = key.as_ref().filter(|_| has_header(index));
-        if let Some(key) = key.filter(|key| headers.last().is_none_or(|header| header.key != **key)) {
-            let known = old.iter().position(|header| header.key == *key).map(|known| old.remove(known));
-            let header = known.unwrap_or_else(|| Header::new(&ui, key.clone()));
-            rows.push(View::from(&header.row.pill.view));
-            headers.push(header);
-        }
-        rows.push(View::from(&tab.row.pill.view));
-        let shown = shell.shows(tab, key);
-        tab.row.open(shown);
-        if !shown {
-            hidden.push(tab.id);
-        }
-    }
-    for header in &old {
-        header.button.set_visible(0);
-        header.edit_pill.view.set_visible(0);
-        header.row.open(false);
-    }
     update(|shell| {
+        shell.arrange();
+        let places: Vec<Place> = shell.rows().into_iter().map(|(tab, key)| (tab.id, key)).collect();
+        let mut old = std::mem::take(&mut shell.headers);
+        for (index, (_, key)) in places.iter().enumerate() {
+            let is_alone = |key: &&Key| matches!(key, Key::Site(_)) && members(&places, index).len() == 1;
+            let Some(key) = key.as_ref().filter(|key| !is_alone(key)) else { continue };
+            if shell.headers.last().is_some_and(|header| header.key == *key) {
+                continue;
+            }
+            let known = old.iter().position(|header| header.key == *key).map(|known| old.remove(known));
+            let header = known.unwrap_or_else(|| Header { id: shell.next_id(), key: key.clone() });
+            shell.headers.push(header);
+        }
         shell.editing.take_if(|id| old.iter().any(|header| header.id == *id));
         // Nobody should move or group tabs that they don't see.
-        shell.selected.retain(|id| !hidden.contains(id) && shell.tabs.iter().any(|tab| tab.id == *id));
-        shell.headers = headers;
-        shell.leaving.extend(old.into_iter().map(|header| header.row));
+        let listed = shell.listed();
+        shell.selected.retain(|id| listed.contains(id));
     });
-
-    let leaving = SHELL.with_borrow(|shell| shell.leaving.clone());
-    let is_at = |place: i32, view: &View| {
-        ui.tab_list.child_view_at(place).is_some_and(|child| child.is_same(Some(&mut view.clone())) != 0)
-    };
-    let mut place = 0;
-    for row in &mut rows {
-        while leaving.iter().any(|gone| is_at(place, &View::from(&gone.pill.view))) {
-            place += 1;
-        }
-        if !is_at(place, row) {
-            ui.tab_list.reorder_child_view(Some(row), place);
-        }
-        place += 1;
-    }
 }
 
 pub fn move_active(step: isize) {
@@ -646,11 +564,10 @@ pub fn untile(id: u32) {
     focus_page();
 }
 
-/// Puts the selected tabs into a group of their own. They stop being tiles, which would be another group.
-pub fn add() {
+/// Puts tabs into a group of their own. They stop being tiles, which would be another group.
+pub fn add(selection: Vec<u32>) {
     let group = update(|shell| {
         let id = shell.next_id();
-        let selection = shell.selection();
         shell.tabs.iter_mut().filter(|tab| selection.contains(&tab.id)).for_each(|tab| {
             tab.group = Some(id);
             tab.tiling = None;
@@ -662,22 +579,24 @@ pub fn add() {
         Key::Made(id)
     });
     super::render();
-    let made = |shell: &Shell| shell.headers.iter().find(|header| header.key == group).map(|header| header.id);
+    let made = |shell: &Shell| shell.header_of(Some(&group)).map(|header| header.id);
     if let Some(id) = SHELL.with_borrow(made) {
         edit(id);
     }
 }
 
+/// The editor opens once the list has scrolled to the header and said where it is.
 pub fn edit(id: u32) {
-    update(|shell| shell.editing = Some(id));
-    let Some((shell, ui)) = snapshot() else { return };
-    let Some(header) = shell.header(id) else { return };
-    // Scrolls it into view, as for tabs.
-    header.button.request_focus();
+    update(|shell| {
+        shell.editing = Some(id);
+        shell.edited_y = None;
+        shell.sent_list.forget_rows();
+    });
     super::render();
-    ui.group_editor.field.set_text(Some(&shell.group_name(&header.key).into()));
-    // The card can't take the focus before it lies in its new place.
-    later(Action::FocusGroupName, FOCUS_MS);
+    let Some((shell, ui)) = snapshot() else { return };
+    if let Some(header) = shell.header(id) {
+        ui.group_editor.field.set_text(Some(&shell.group_name(&header.key).into()));
+    }
 }
 
 pub fn focus_name() {
@@ -685,8 +604,6 @@ pub fn focus_name() {
     if shell.editing.is_some() {
         ui.group_editor.field.request_focus();
         ui.group_editor.field.select_all(0);
-        // The focus on the header gave the list a background again, as for tabs.
-        later(Action::Render, REPAINT_MS);
     }
 }
 

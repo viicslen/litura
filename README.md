@@ -49,6 +49,7 @@ Pages from your history come first, then searches from Google, DuckDuckGo, Brave
 - **Downloads and permission prompts** in the same style as the rest.
 - **Light and dark**, following the system or fixed.
 - **Flat or raised.** The page has its own frame, or shares one raised sheet with the top bar.
+- **A top bar that hides.** Choose **Hide Automatically** in the settings to give the page more space. The bar opens over the page when you point at the top edge. <kbd>Ctrl</kbd> <kbd>L</kbd> and <kbd>Ctrl</kbd> <kbd>T</kbd> then show only an address bar over the page. With <kbd>Ctrl</kbd> <kbd>T</kbd>, the new tab opens once you enter an address.
 
 ## Its own pages
 

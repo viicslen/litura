@@ -51,6 +51,9 @@ pub const BLANK: &str = "about:blank";
 pub const ERROR_PAGE: &str = "data:text/html;charset=utf-8,";
 
 const BAR_WIDTH: i32 = BUTTON_SIZE + 2 * GAP;
+const TOP_BAR_HEIGHT: i32 = BUTTON_SIZE + 2 * GAP;
+/// Of the address bar while it floats over the page alone.
+const PROMPT_WIDTH: i32 = 640;
 /// Of the open sidebar and the app panel, in the order of `Side`.
 const DEFAULT_WIDTHS: [i32; 2] = [260, 420];
 const MIN_WIDTHS: [i32; 2] = [160, 280];
@@ -127,6 +130,14 @@ enum Side {
     Panel,
 }
 
+/// What the floating address bar is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Prompt {
+    /// A tab that only opens once there is an address.
+    NewTab,
+    OpenTab,
+}
+
 /// What the user can drag, and what it can be dropped on.
 #[derive(Clone, Copy, PartialEq)]
 enum Item {
@@ -145,6 +156,8 @@ enum Item {
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
     NewTab,
+    /// Asks for the address first while the top bar is hidden.
+    PromptTab,
     ShowTab(u32),
     OpenTabMenu,
     TabMenuClosed,
@@ -210,6 +223,7 @@ enum Action {
     SendAnswers,
     DropApp(u32),
     CheckHover,
+    CheckBar,
     UnloadIdle,
     Uncover,
     Frame,
@@ -217,6 +231,7 @@ enum Action {
     RenderGathered,
     SidebarSpace,
     TabsEdge,
+    BarEdge,
     TilePlace(usize),
     TileEdge(usize),
     ReopenTab,
@@ -262,7 +277,7 @@ const CTRL: u8 = 2;
 const ALT: u8 = 4;
 
 const SHORTCUTS: [(i32, u8, Action); 33] = [
-    (b'T' as i32, CTRL, Action::NewTab),
+    (b'T' as i32, CTRL, Action::PromptTab),
     (b'W' as i32, CTRL, Action::CloseActiveTab),
     (b'L' as i32, CTRL, Action::EditAddress),
     (b'R' as i32, CTRL, Action::Reload),
@@ -696,6 +711,14 @@ struct Ui {
     zoom: LabelButton,
     zoom_pill: Rc<Pill>,
     toolbar: Panel,
+    /// Floats over the page and holds the top bar while it hides by itself. The slot then keeps a gap above the page.
+    bar_host: Panel,
+    bar_card: Card,
+    bar_slot: Panel,
+    /// The buttons on both sides of the address.
+    bar_buttons: [Panel; 2],
+    /// Notices the pointer at the top while the bar is hidden.
+    bar_edge: (LabelButton, OverlayController),
     /// Beside the page, from the left: the closed sidebar's place, and everything that isn't the sidebar or panel.
     sidebar_gap: Panel,
     main: Panel,
@@ -798,6 +821,12 @@ struct Shell {
     /// Whether the pointer is on the grip of the unpinned sidebar.
     on_tabs_edge: bool,
     panel_slide: Motion,
+    /// Only used while the top bar hides by itself.
+    bar_open: Motion,
+    /// Whether `Action::CheckBar` is on its way.
+    bar_due: bool,
+    /// Set while only the address bar floats over the page.
+    prompt: Option<Prompt>,
     rail_hidden: bool,
     rail_slide: Motion,
     /// The app that was open when the rail was hidden.
@@ -925,6 +954,21 @@ impl Shell {
 
     fn rail_visible(&self) -> bool {
         self.rail_slide.value > 0.0 || self.rail_slide.target > 0.0
+    }
+
+    fn hides_bar(&self) -> bool {
+        settings::current().hide_bar && !self.bare
+    }
+
+    /// Whether the top bar is in use, wherever the pointer is.
+    fn holds_bar(&self, ui: &Ui) -> bool {
+        let drags_pin = matches!(self.pressed.or(self.dragged_item()), Some(Item::Pin(_)));
+        drags_pin
+            || self.prompt.is_some()
+            || self.show_downloads
+            || self.show_extensions
+            || self.popup.is_some()
+            || uses_address(ui)
     }
 
     fn suggestions(&self) -> Vec<Suggestion> {
@@ -1875,8 +1919,16 @@ fn arrange(ui: &Ui, bare: bool) {
     ui.panel_frame.set_insets(Some(&even(line)));
     ui.main.set_insets(Some(&even(sheet_line)));
     // The line above must not push the buttons out of line with those beside the sheet.
-    let side = if raised { GAP } else { 0 };
-    ui.toolbar.set_insets(Some(&Insets { top: -sheet_line, left: side, right: side, bottom: 0 }));
+    let hides = settings::current().hide_bar;
+    let side = if raised || hides { GAP } else { 0 };
+    let top = if hides { 0 } else { -sheet_line };
+    ui.toolbar.set_insets(Some(&Insets { top, left: side, right: side, bottom: 0 }));
+    if hides != (ui.bar_host.child_view_count() > 0) {
+        let (from, to) = if hides { (&ui.main, &ui.bar_host) } else { (&ui.bar_host, &ui.main) };
+        from.remove_child_view(Some(&mut View::from(&ui.toolbar)));
+        to.add_child_view_at(Some(&mut View::from(&ui.toolbar)), 0);
+    }
+    ui.bar_slot.set_visible((hides && !bare) as _);
 }
 
 fn escape() {
@@ -1914,7 +1966,8 @@ pub fn page_url(browser: &Browser, url: String) {
         return;
     }
     render_soon();
-    let editing = SHELL.with_borrow(|shell| shell.ui.as_ref().is_some_and(|ui| ui.address.has_focus() != 0));
+    let editing = SHELL
+        .with_borrow(|shell| shell.prompt.is_some() || shell.ui.as_ref().is_some_and(|ui| ui.address.has_focus() != 0));
     if !editing {
         show_address();
     }
@@ -2111,8 +2164,11 @@ fn open_url(url: String) {
     let Some((shell, _)) = snapshot() else { return };
     let Some(tab) = shell.active_tab() else { return };
     update(Shell::close_suggestions);
-    if address::needs_chrome(&url) || tab.page.is_chrome() {
+    if shell.prompt == Some(Prompt::NewTab) || address::needs_chrome(&url) || tab.page.is_chrome() {
         open_tab(&url, true);
+        if close_prompt() {
+            render();
+        }
         return;
     }
     tab.page.load(&url);
@@ -2124,6 +2180,9 @@ fn open_url(url: String) {
     // A blank tab's page is hidden, and a hidden page can't take focus.
     render();
     tab.page.view.request_focus();
+    if close_prompt() {
+        render();
+    }
 }
 
 fn show_address() {
@@ -2232,10 +2291,63 @@ fn address_entered() {
     }
 }
 
+fn prompt_tab() {
+    let Some((shell, _)) = snapshot() else { return };
+    if !shell.hides_bar() {
+        open_tab(BLANK, true);
+    } else if shell.prompt == Some(Prompt::NewTab) {
+        leave_prompt();
+    } else {
+        open_prompt(Prompt::NewTab);
+    }
+}
+
+fn edit_address() {
+    let Some((shell, ui)) = snapshot() else { return };
+    // A top bar that is open already stays where it is.
+    let floats = shell.prompt == Some(Prompt::NewTab) || shell.prompt.is_none() && shell.bar_open.target == 0.0;
+    if shell.hides_bar() && floats {
+        open_prompt(Prompt::OpenTab);
+    }
+    ui.address.request_focus();
+    ui.address.select_all(0);
+}
+
+fn open_prompt(prompt: Prompt) {
+    let Some((_, ui)) = snapshot() else { return };
+    show_address();
+    if prompt == Prompt::NewTab {
+        set_address("", 0);
+    }
+    // It opens at another place, so it can't go on from where the top bar is.
+    update(|shell| (shell.prompt, shell.bar_open) = (Some(prompt), Motion::default()));
+    // Before the render, which closes it without the focus.
+    ui.address.request_focus();
+    render();
+}
+
+/// Returns whether it was open. The caller renders.
+fn close_prompt() -> bool {
+    let was_open = update(|shell| shell.prompt.take()).is_some();
+    if was_open {
+        update(|shell| shell.bar_open = Motion::default());
+        show_address();
+    }
+    was_open
+}
+
+fn leave_prompt() {
+    close_prompt();
+    focus_page();
+    render();
+}
+
 /// Closes the suggestions first, and then drops what was typed.
 fn address_escaped() {
     let Some((shell, _)) = snapshot() else { return };
-    if shell.suggestions().is_empty() || shell.history {
+    if shell.prompt.is_some() {
+        leave_prompt();
+    } else if shell.suggestions().is_empty() || shell.history {
         show_address();
         later(Action::SelectAddress, 0);
         render();
@@ -2852,6 +2964,39 @@ fn check_hover() {
     }
 }
 
+fn watch_bar() {
+    if !update(|shell| std::mem::replace(&mut shell.bar_due, true)) {
+        later(Action::CheckBar, HOVER_DELAY_MS);
+    }
+}
+
+/// Opens the top bar at the pointer, and looks again and again whether it's still in use.
+fn check_bar() {
+    update(|shell| shell.bar_due = false);
+    let Some((shell, ui)) = snapshot().filter(|(shell, _)| shell.hides_bar()) else { return };
+    let was_open = shell.bar_open.target > 0.0;
+    let is_pointed_at = || {
+        if !was_open {
+            return is_hovered(&ui.bar_edge.0);
+        }
+        // The address field keeps the pointer from what lies behind it. But a button that gets enabled looks for itself.
+        let behind = &ui.bar_card.shape.view;
+        behind.set_enabled(0);
+        behind.set_enabled(1);
+        is_hovered(behind)
+    };
+    let open = shell.holds_bar(&ui) || is_pointed_at();
+    if open != was_open {
+        update(|shell| shell.bar_open.target = open as u8 as f32);
+        // It moves away from under the pointer, which CEF doesn't notice.
+        ui.bar_edge.0.set_state(ButtonState::NORMAL);
+        animate();
+    }
+    if open {
+        watch_bar();
+    }
+}
+
 fn resize(side: Side) {
     let Some((shell, ui)) = snapshot() else { return };
     let index = side as usize;
@@ -2885,8 +3030,14 @@ fn run(action: Action) {
     };
     let browser = || page(false).and_then(|page| page.view.browser());
     // These need the part of the interface that full screen hides.
-    if matches!(action, Action::NewTab | Action::EditAddress | Action::ToggleHistory | Action::OpenPage(_)) {
+    if matches!(
+        action,
+        Action::NewTab | Action::PromptTab | Action::EditAddress | Action::ToggleHistory | Action::OpenPage(_)
+    ) {
         leave_full_screen();
+    }
+    if action == Action::ToggleHistory && close_prompt() {
+        render();
     }
     match action {
         Action::ReopenTab => reopen_tab(),
@@ -2964,6 +3115,7 @@ fn run(action: Action) {
         }
         Action::Escape => escape(),
         Action::NewTab => open_tab(BLANK, true),
+        Action::PromptTab => prompt_tab(),
         Action::ShowTab(id) => select_tab(id),
         Action::OpenTabMenu => open_tab_menu(),
         Action::TabMenuClosed => {
@@ -2992,12 +3144,7 @@ fn run(action: Action) {
         Action::Back => browser().iter().for_each(|browser| browser.go_back()),
         Action::Forward => browser().iter().for_each(|browser| browser.go_forward()),
         Action::Reload => page(false).iter().for_each(Page::reload),
-        Action::EditAddress => {
-            if let Some((_, ui)) = snapshot() {
-                ui.address.request_focus();
-                ui.address.select_all(0);
-            }
-        }
+        Action::EditAddress => edit_address(),
         Action::SelectAddress => {
             // Keys that came in since the focus did are already in the field, and the next one would replace them.
             if let Some((shell, ui)) = snapshot()
@@ -3104,6 +3251,7 @@ fn run(action: Action) {
             }
         }
         Action::CheckHover => check_hover(),
+        Action::CheckBar => check_bar(),
         Action::UnloadIdle => unload_idle(),
         Action::Uncover => {
             if let Some((_, ui)) = snapshot() {
@@ -3116,7 +3264,12 @@ fn run(action: Action) {
             update(|shell| shell.render_due = false);
             render();
         }
-        Action::SidebarSpace | Action::TabsEdge | Action::TilePlace(_) | Action::TileEdge(_) | Action::Nothing => {}
+        Action::SidebarSpace
+        | Action::TabsEdge
+        | Action::BarEdge
+        | Action::TilePlace(_)
+        | Action::TileEdge(_)
+        | Action::Nothing => {}
     }
 }
 
@@ -3172,6 +3325,7 @@ fn frame() {
         let visible = (shell.panel_visible(), shell.rail_visible());
         let panels_moving = shell.panel_slide.step(share)
             | shell.rail_slide.step(share)
+            | shell.bar_open.step(share)
             | shell.suggestions_open.step(share)
             | shell.downloads_open.step(share)
             | shell.extensions_open.step(share)
@@ -3260,13 +3414,19 @@ fn extension_image(png: &[u8]) -> Option<Image> {
     Some(image)
 }
 
+/// Pressing a suggestion takes the focus before it opens the suggestion.
+fn uses_address(ui: &Ui) -> bool {
+    ui.address.has_focus() != 0 || ui.suggestion_rows.iter().any(|row| is_hovered(&row.title) || is_hovered(&row.url))
+}
+
 /// Brings every widget in line with the current state.
 fn render() {
-    // Pressing a suggestion takes the focus before it opens the suggestion.
-    let in_use = snapshot().is_none_or(|(_, ui)| {
-        ui.address.has_focus() != 0
-            || ui.suggestion_rows.iter().any(|row| is_hovered(&row.title) || is_hovered(&row.url))
-    });
+    // What the user typed for a new tab stays while they look something up in another window.
+    let in_use =
+        snapshot().is_none_or(|(shell, ui)| uses_address(&ui) || shell.prompt.is_some() && ui.window.is_active() == 0);
+    if !in_use {
+        close_prompt();
+    }
     if !in_use && SHELL.with_borrow(|shell| shell.history) {
         show_address();
     }
@@ -3295,6 +3455,16 @@ fn render() {
         }
         shell.find_open.target = shell.search.is_some() as u8 as f32;
     });
+    if let Some((shell, ui)) = snapshot() {
+        if !shell.hides_bar() {
+            update(|shell| shell.bar_open = Motion::default());
+        } else {
+            if shell.holds_bar(&ui) {
+                update(|shell| shell.bar_open.target = 1.0);
+            }
+            watch_bar();
+        }
+    }
     show_question();
     groups::render();
     let waiting: Vec<Tab> = update(|shell| {
@@ -3331,6 +3501,7 @@ fn render() {
         &ui.backdrop,
         &ui.panel,
         &ui.toggle_rail_pill.view,
+        &ui.bar_card.view,
         &ui.suggestion_card.view,
         &ui.download_card.view,
         &ui.extension_card.view,
@@ -3345,14 +3516,15 @@ fn render() {
         root.set_background_color(0);
         clear_backgrounds(root);
     }
-    for button in [&ui.tabs_edge.0, &ui.beside_tabs.0] {
+    for button in [&ui.tabs_edge.0, &ui.beside_tabs.0, &ui.bar_edge.0] {
         button.set_background_color(0);
     }
     if let Some(cover) = ui.cover.contents_view() {
         cover.set_background_color(theme.sheet);
     }
     ui.main.set_background_color(theme.card_outline);
-    ui.toolbar.set_background_color(theme.sheet);
+    ui.toolbar.set_background_color(if settings::current().hide_bar { 0 } else { theme.sheet });
+    ui.bar_slot.set_background_color(theme.sheet);
     let around = around_app(&shell, theme);
     ui.panel_frame.set_background_color(theme.card_outline);
     ui.panel_pages.set_background_color(around);
@@ -3385,7 +3557,7 @@ fn render() {
         ui.back.set_enabled(browser.as_ref().map_or(0, |browser| browser.can_go_back()));
         ui.forward.set_enabled(browser.as_ref().map_or(0, |browser| browser.can_go_forward()));
         ui.add_app.set_enabled(address::is_web(&tab.page.url) as _);
-        ui.insecure.set_visible(tab.page.is_insecure() as _);
+        ui.insecure.set_visible((tab.page.is_insecure() && shell.prompt != Some(Prompt::NewTab)) as _);
         // Chromium counts in steps of 20%.
         let percent = tab.page.host().map_or(100, |host| (100.0 * 1.2f64.powf(host.zoom_level())).round() as i32);
         set_label(&ui.zoom, &format!("{percent}%"));
@@ -3413,7 +3585,10 @@ fn render() {
     ui.star.set_image(ButtonState::NORMAL, star.clone().as_mut());
     ui.star.set_accessible_name(Some(&star_name));
     ui.star.set_tooltip_text(Some(&star_name));
-    ui.star_pill.view.set_visible(url.is_some() as _);
+    ui.star_pill.view.set_visible((url.is_some() && shell.prompt != Some(Prompt::NewTab)) as _);
+    for buttons in &ui.bar_buttons {
+        buttons.set_visible(shell.prompt.is_none() as _);
+    }
     let hint = if shell.history { "Search History" } else { "e.g. search.nixos.org" };
     ui.address.set_placeholder_text(Some(&CefString::from(hint)));
 
@@ -3671,6 +3846,19 @@ fn place(shell: &Shell, ui: &Ui) {
     let panel_grip = panel_open.then_some(x + 1);
     ui.grips[Side::Panel as usize].place(panel_grip, CARD_RADIUS, grip_height, around_app(shell, theme));
 
+    let main = ui.main.bounds();
+    // Reaches below the button for the rail when that floats at the end of the bar, but not below a floating panel.
+    let end = if shell.rail_visible() { main.x + main.width } else { window.width };
+    let end = if shell.panel_visible() && !shell.pinned.panel { end.min(x) } else { end };
+    let bar = Rect { x: main.x, y: 0, width: (end - main.x).max(1), height: TOP_BAR_HEIGHT };
+    let prompt_width = PROMPT_WIDTH.min(main.width - 2 * GAP).max(1);
+    let prompt_x = main.x + (main.width - prompt_width) / 2;
+    let prompt = Rect { x: prompt_x, y: window.height / 5, width: prompt_width, height: TOP_BAR_HEIGHT };
+    let is_hidden = shell.hides_bar() && shell.bar_open.target == 0.0;
+    let bar_edge = Rect { height: GAP, ..bar.clone() };
+    ui.bar_edge.1.set_bounds(Some(if is_hidden { &bar_edge } else { &away }));
+    ui.bar_card.place(theme, if shell.prompt.is_some() { prompt } else { bar }, shell.bar_open);
+
     ui.page_corners.place(&ui.main, &window, settings::current().raised && !shell.bare, window.width);
     tiles::place(shell, ui, theme, &window);
     ui.panel_corners.place(&ui.panel_frame, &window, shell.panel_visible() && !shell.bare, rail);
@@ -3680,7 +3868,10 @@ fn place(shell: &Shell, ui: &Ui) {
         icon.set_position(Some(&Point { x: hidden, y: icon.position().y }));
     }
     let x = if shell.bare { -BAR_WIDTH } else { rail };
-    let button = Rect { x, y: GAP - 2, width: BAR_WIDTH, height: ROW_HEIGHT };
+    let hides_button = shell.hides_bar() && shell.rail_hidden;
+    let bar_shown = if shell.prompt.is_some() { 0.0 } else { shell.bar_open.value };
+    let raise = if hides_button { between(TOP_BAR_HEIGHT, 0, bar_shown) } else { 0 };
+    let button = Rect { x, y: GAP - 2 - raise, width: BAR_WIDTH, height: ROW_HEIGHT };
     ui.toggle_rail_overlay.set_bounds(Some(&button));
 
     let address = ui.address_pill.view.bounds_in_screen();
@@ -3706,7 +3897,8 @@ fn place(shell: &Shell, ui: &Ui) {
     let button = shell.popup_button().and_then(|index| ui.pinned_extensions.get(index));
     let button = button.map_or(&ui.extensions_pill, |(_, pill)| pill).view.bounds_in_screen();
     let right = button.x - window.x + button.width;
-    let width = (shell.popup_size.width + 2 * GAP).min(right - GAP);
+    // A hidden top bar lies outside the window, and its buttons with it.
+    let width = (shell.popup_size.width + 2 * GAP).min(right - GAP).max(1);
     let height = (shell.popup_size.height + 2 * GAP).min(window.height - y - GAP);
     // Its page needs a size to load, even before the card opens.
     ui.popup_card.lay_out(theme, Rect { x: right - width, y, width, height }, shell.popup_open);
@@ -3954,11 +4146,10 @@ fn build(window: &Window) -> Ui {
     let settings_pill = Pill::around(&settings, (0, 0));
     let toggle_rail_room = panel(Some(BUTTON_SIZE));
     let toolbar = panel(None);
-    let tools = [
-        (View::from(&back_pill.view), 0),
-        (View::from(&forward_pill.view), 0),
-        (View::from(&reload_pill.view), 0),
-        (View::from(&address_pill.view), 1),
+    let bar_buttons = [panel(None), panel(None)];
+    let before = [&back_pill, &forward_pill, &reload_pill].map(|pill| (View::from(&pill.view), 0));
+    stack(&bar_buttons[0], true, none(), GAP, &before);
+    let after = [
         (View::from(&zoom_pill.view), 0),
         (View::from(&turn_tiles_pill.view), 0),
         (View::from(&private_label), 0),
@@ -3967,10 +4158,15 @@ fn build(window: &Window) -> Ui {
         (View::from(&downloads_pill.view), 0),
         (View::from(&toggle_rail_room), 0),
     ];
+    stack(&bar_buttons[1], true, none(), GAP, &after);
+    let tools =
+        [(View::from(&bar_buttons[0]), 0), (View::from(&address_pill.view), 1), (View::from(&bar_buttons[1]), 0)];
     stack(&toolbar, true, Insets { left: 0, right: 0, ..even.clone() }, GAP, &tools);
     let pages = panel(None);
     let main = panel(None);
-    stack(&main, false, none(), 0, &[(View::from(&toolbar), 0), (View::from(&pages), 1)]);
+    let bar_slot = panel_create(Some(&mut RowHeight::new(GAP))).expect("CEF could not create a panel");
+    let parts = [(View::from(&toolbar), 0), (View::from(&bar_slot), 0), (View::from(&pages), 1)];
+    stack(&main, false, none(), 0, &parts);
 
     let panel_title = button("", "", Action::Nothing);
     panel_title.set_horizontal_alignment(HorizontalAlignment::LEFT);
@@ -4113,14 +4309,18 @@ fn build(window: &Window) -> Ui {
     let find = FindCard::new(window);
     let question = QuestionCard::new(window);
 
-    let sensor = || {
-        let button = button("", "", Action::TabsEdge);
+    let sensor = |action| {
+        let button = button("", "", action);
         button.set_focusable(0);
         let overlay = overlay(window, View::from(&button), false);
         (button, overlay)
     };
     let tiles = TileViews::new(window);
-    let beside_tabs = sensor();
+    let bar_edge = sensor(Action::BarEdge);
+    let bar_host = panel(None);
+    bar_host.set_to_fill_layout();
+    let bar_card = Card::new(window, &bar_host, true);
+    let beside_tabs = sensor(Action::TabsEdge);
     let backdrop_overlay = overlay(window, View::from(&backdrop), false);
     // CEF only accepts this kind of page before all others, and the sidebar has one.
     let chrome = handlers::create_view(BLANK, RuntimeStyle::CHROME).expect("CEF could not create a page");
@@ -4132,7 +4332,7 @@ fn build(window: &Window) -> Ui {
 
     let grips = [("Resize Tabs", Side::Tabs), ("Resize Side Panel", Side::Panel)];
     let grips = grips.map(|(name, side)| Grip::new(window, name, Action::Resize(side)));
-    let tabs_edge = sensor();
+    let tabs_edge = sensor(Action::TabsEdge);
     let toggle_rail_overlay = overlay(window, View::from(&toggle_rail_pill.view), false);
 
     let suggestion_rows: Vec<SuggestionRow> = (0..HISTORY).map(suggestion_row).collect();
@@ -4289,6 +4489,11 @@ fn build(window: &Window) -> Ui {
         zoom,
         zoom_pill,
         toolbar,
+        bar_host,
+        bar_card,
+        bar_slot,
+        bar_buttons,
+        bar_edge,
         sidebar_gap,
         main,
         panel_header,
@@ -4450,6 +4655,9 @@ wrap_button_delegate! {
             }
             if self.action == Action::TabsEdge {
                 later(Action::CheckHover, 0);
+            }
+            if self.action == Action::BarEdge {
+                watch_bar();
             }
         }
     }

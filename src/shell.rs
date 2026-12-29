@@ -33,12 +33,14 @@ use std::{
 
 mod find;
 mod groups;
+mod lift;
 mod question;
 mod tiles;
 
 pub use find::found as matches_found;
 use find::{FindCard, Search};
 use groups::{Editor, Header};
+use lift::{Lift, LiftCard, Pointer};
 use question::QuestionCard;
 use tiles::{Tile, TileViews};
 pub use tiles::{can_tile, open_tile, page_focused, tab_beside};
@@ -83,7 +85,7 @@ const DOWNLOADS_MS: i64 = 4000;
 /// Long enough for most drags to end.
 const SAVE_MS: i64 = 1000;
 const FOCUS_MS: i64 = 100;
-/// How long a tab may be on its way to another place.
+/// How long a pinned extension or an edge between tiles may be on its way to another place.
 const DRAG: Duration = Duration::from_secs(5);
 const CLOSED_TABS: usize = 25;
 /// Gives an extension time to react to a page, and asks only once about several changes in a row.
@@ -132,7 +134,6 @@ enum Item {
     Tab(u32),
     /// The header of a group of tabs.
     Group(u32),
-    AfterTabs,
     /// The place among the tiles, counted without the dragged tab. Also the place of an edge.
     Tile(usize),
     /// Below the stacked tile with this place.
@@ -223,6 +224,9 @@ enum Action {
         item: Item,
         target: Item,
     },
+    Lift(Item),
+    FollowPointer,
+    CheckRelease,
     ToggleMute(u32),
     MuteActiveTab,
     NewGroup,
@@ -396,6 +400,8 @@ struct Pill {
     picked: Cell<bool>,
     /// The color of the tab group around it.
     group: Cell<Option<u32>>,
+    /// Whether it's the free place for what the user drags.
+    vacant: Cell<bool>,
     buttons: Vec<LabelButton>,
     glow: Cell<Motion>,
     chosen: Cell<Motion>,
@@ -417,6 +423,7 @@ impl Pill {
             joined: Cell::default(),
             picked: Cell::default(),
             group: Cell::default(),
+            vacant: Cell::default(),
             buttons,
             glow: Cell::default(),
             chosen: Cell::default(),
@@ -431,8 +438,9 @@ impl Pill {
         self.chosen.set(Motion { target: chosen as u8 as f32, ..self.chosen.get() });
     }
 
-    fn step(&self, share: f32) -> bool {
+    fn step(&self, share: f32, glows: bool) -> bool {
         let glow = |button: &LabelButton| match button.state() {
+            _ if !glows => 0.0,
             ButtonState::PRESSED => 2.0,
             ButtonState::HOVERED => 1.0,
             _ => 0.0,
@@ -452,6 +460,9 @@ impl Pill {
         let light = fade(theme.foreground, 0.08 * (glow + (self.is_field || left || right) as u8 as f32));
         let (fill, outline) = if self.is_field {
             (light, mix(light, theme.accent, chosen))
+        } else if self.vacant.get() {
+            let color = self.group.get().unwrap_or(theme.accent);
+            (fade(color, 0.12), fade(color, 0.7))
         } else {
             let selected = self.group.get().map_or(theme.selected, |color| fade(color, 0.4));
             let picked = self.picked.get();
@@ -598,6 +609,7 @@ struct Tab {
 #[derive(Clone)]
 struct Row {
     pill: Rc<Pill>,
+    content: Panel,
     /// The part of the group's box that lies behind this row.
     back: Rc<Shape>,
     full_height: i32,
@@ -615,7 +627,13 @@ impl Row {
         let pill = Rc::new(Pill::new(view, View::from(&content), buttons, (GAP, pad), RADIUS));
         let back = Rc::new(Shape::new());
         pill.view.add_child_view_at(Some(&mut View::from(&back.view)), 0);
-        Self { pill, back, full_height, height, share: Rc::new(Cell::new(Motion { value: 1.0, target: 1.0 })) }
+        Self { pill, content, back, full_height, height, share: Rc::new(Cell::new(Motion { value: 1.0, target: 1.0 })) }
+    }
+
+    /// Leaves only an outline while the user drags what is in it.
+    fn vacate(&self, vacant: bool) {
+        self.pill.vacant.set(vacant);
+        self.content.set_visible(!vacant as _);
     }
 
     fn open(&self, open: bool) {
@@ -712,6 +730,8 @@ struct Ui {
     new_group: LabelButton,
     new_group_pill: Rc<Pill>,
     group_editor: Editor,
+    lift_card: LiftCard,
+    pointer: Pointer,
     /// Widens the free space beside the page while the tabs are pinned.
     pinned_tabs_slot: Panel,
     backdrop: Panel,
@@ -899,7 +919,9 @@ struct Shell {
     saved_session: String,
     /// What is under the pressed mouse button.
     pressed: Option<Item>,
-    /// What the pointer left while the button was down, and since when.
+    /// The tabs that the user drags.
+    lift: Option<Lift>,
+    /// The pinned extension or edge that the pointer left while the button was down, and since when.
     dragged: Option<(Item, Instant)>,
     /// When the last frame was drawn, or nothing while everything stands still.
     last_frame: Option<Instant>,
@@ -933,11 +955,6 @@ impl Shell {
     /// The active tab and those picked beside it, in their order.
     fn selection(&self) -> Vec<u32> {
         self.tabs.iter().map(|tab| tab.id).filter(|id| self.is_selected(*id)).collect()
-    }
-
-    fn is_dragged(&self, id: u32) -> bool {
-        let Some(Item::Tab(dragged)) = self.dragged_item() else { return false };
-        dragged == id || self.is_selected(dragged) && self.is_selected(id)
     }
 
     fn opened_app(&self) -> Option<&WebApp> {
@@ -1457,8 +1474,9 @@ fn reopen_tab() {
     }
 }
 
-/// CEF tells nothing about a pointer that moves with its button down. But the pressed tab says when the pointer leaves
-/// it, and the tab where the button is released is the next one to notice the pointer. Pinned extensions work alike.
+/// CEF tells nothing about a pointer that moves with its button down. But what was pressed says when the pointer leaves
+/// it. For tabs, `lift` goes on from there. For pinned extensions and the edges of tiles, what lies where the button is
+/// released is the next to notice the pointer.
 fn touched(item: Item, state: ButtonState) {
     let dropped = update(|shell| match state {
         ButtonState::PRESSED => {
@@ -1475,11 +1493,13 @@ fn touched(item: Item, state: ButtonState) {
             dragged.filter(|dragged| *dragged != item)
         }
         _ => {
-            if shell.pressed.take_if(|pressed| *pressed == item).is_some() {
+            let left = shell.pressed.take_if(|pressed| *pressed == item).is_some();
+            if left && matches!(item, Item::Tab(_) | Item::Group(_)) {
+                later(Action::Lift(item), 0);
+            } else if left {
                 shell.dragged = Some((item, Instant::now()));
                 later(Action::Render, 0);
                 later(Action::Render, DRAG.as_millis() as i64);
-                later(Action::CheckHover, DRAG.as_millis() as i64);
             }
             None
         }
@@ -1952,7 +1972,9 @@ fn arrange(ui: &Ui, bare: bool) {
 
 fn escape() {
     let (asked, filling) = SHELL.with_borrow(|shell| (shell.shown_question.is_some(), shell.filling.is_some()));
-    if asked {
+    if SHELL.with_borrow(|shell| shell.lift.is_some()) {
+        lift::finish(false);
+    } else if asked {
         answer_question(Some(false));
     } else if filling {
         stop_filling();
@@ -2894,7 +2916,7 @@ fn check_hover() {
     let hovered = tab_buttons.chain(header_buttons).chain(other_buttons).any(is_hovered)
         || shell.editing.is_some()
         || shell.tab_menu_open
-        || matches!(shell.dragged_item(), Some(Item::Tab(_) | Item::Group(_)));
+        || shell.lift.is_some();
     let left = hovered || is_hovered(&ui.beside_tabs.0);
     let on_edge = !shell.pinned.tabs && (is_hovered(&ui.tabs_edge.0) || shell.on_tabs_edge && !left);
     if on_edge != shell.on_tabs_edge {
@@ -2960,9 +2982,6 @@ fn run(action: Action) {
         Action::Move(step) if step_pin(step) => {}
         Action::Move(step) => groups::move_active(step),
         Action::DropOn { item, target } => match (item, target) {
-            (Item::Tab(_) | Item::Group(_), Item::Tab(_) | Item::Group(_) | Item::AfterTabs) => {
-                groups::drop_on(item, target);
-            }
             (item, Item::Tile(place)) => tiles::drop_on(item, place),
             (Item::Pin(from), Item::Pin(to)) => {
                 update(|shell| shell.move_pin(from, to));
@@ -2974,6 +2993,9 @@ fn run(action: Action) {
             }
             _ => {}
         },
+        Action::Lift(item) => lift::start(item),
+        Action::FollowPointer => lift::follow(),
+        Action::CheckRelease => lift::check_release(),
         Action::ToggleMute(id) => toggle_mute(id),
         Action::MuteActiveTab => {
             if let Some(id) = SHELL.with_borrow(|shell| shell.active) {
@@ -3220,7 +3242,7 @@ fn frame() {
         return;
     };
     for pill in shell.pills() {
-        moving |= pill.step(share);
+        moving |= pill.step(share, shell.lift.is_none());
     }
     for row in shell.leaving.iter().filter(|row| row.height.get() == 0) {
         ui.tab_list.remove_child_view(Some(&mut View::from(&row.pill.view)));
@@ -3350,6 +3372,7 @@ fn render() {
         &ui.question.card.view,
         ui.find.root(),
         &ui.group_editor.card.view,
+        &ui.lift_card.card.view,
         &ui.grips[0].view,
         &ui.grips[1].view,
     ] {
@@ -3399,7 +3422,7 @@ fn render() {
         let selected = shell.selected.contains(&tab.id);
         let name = if selected { format!("{name}, selected") } else { name.into() };
         tab.button.set_accessible_name(Some(&CefString::from(name.as_str())));
-        let faint = tab.page.unloaded || tab.page.waiting || shell.is_dragged(tab.id);
+        let faint = tab.page.unloaded || tab.page.waiting;
         tab.button.set_enabled_text_colors(fade(theme.foreground, if faint { 0.6 } else { 1.0 }));
         // Fainter for those that show beside the active one.
         let chosen = if active { 1.0 } else { 0.4 * is_shown as u8 as f32 };
@@ -3410,8 +3433,14 @@ fn render() {
     }
 
     shell.headers.iter().for_each(|header| header.render(&shell, theme));
+    let lifted = |id: u32| shell.lift.as_ref().is_some_and(|lift| lift.tabs.contains(&id) || lift.header == Some(id));
+    let tab_rows = shell.tabs.iter().map(|tab| (tab.id, &tab.row));
+    let rows = tab_rows.chain(shell.headers.iter().map(|header| (header.id, &header.row)));
+    rows.for_each(|(id, row)| row.vacate(lifted(id)));
     ui.tab_menu_pill.view.set_visible(!shell.selected.is_empty() as _);
-    ui.new_group_pill.view.set_visible(!settings::current().group_by_site as _);
+    // With several tabs selected, the menu beside it groups them.
+    let can_group = !settings::current().group_by_site && shell.selected.is_empty();
+    ui.new_group_pill.view.set_visible(can_group as _);
     ui.group_editor.render(&shell, theme);
 
     if let Some(tab) = shell.active_tab() {
@@ -3428,7 +3457,7 @@ fn render() {
     }
     ui.question.render();
     ui.find.render(&shell);
-    let can_escape = shell.bare || shell.shown_question.is_some();
+    let can_escape = shell.bare || shell.shown_question.is_some() || shell.lift.is_some();
     if update(|shell| std::mem::replace(&mut shell.can_escape, can_escape)) != can_escape {
         if can_escape {
             ui.window.set_accelerator(ESCAPE, VK_ESCAPE, 0, 0, 0, 1);
@@ -3698,6 +3727,7 @@ fn place(shell: &Shell, ui: &Ui) {
     ui.tab_list.layout();
     groups::draw_boxes(shell, theme);
     ui.group_editor.place(shell, theme, &window);
+    ui.lift_card.place(shell, theme);
 
     let rail = window.width - BAR_WIDTH;
     let panel_width = GAP + app_width + GAP / 2;
@@ -4197,6 +4227,9 @@ fn build(window: &Window) -> Ui {
     let tabs_edge = sensor();
     let toggle_rail_overlay = overlay(window, View::from(&toggle_rail_pill.view), false);
 
+    let lift_card = LiftCard::new(window);
+    let pointer = Pointer::new(window);
+
     let suggestion_rows: Vec<SuggestionRow> = (0..HISTORY).map(suggestion_row).collect();
     let rows: Vec<(View, i32)> = suggestion_rows.iter().map(|row| (View::from(&row.pill.view), 0)).collect();
     let stacked_rows = panel(None);
@@ -4312,6 +4345,8 @@ fn build(window: &Window) -> Ui {
         new_group,
         new_group_pill,
         group_editor,
+        lift_card,
+        pointer,
         backdrop,
         backdrop_overlay,
         sidebar_overlay,
@@ -4521,7 +4556,6 @@ wrap_button_delegate! {
                 Action::SelectTab(id) => touched(Item::Tab(id), state),
                 Action::ToggleGroup(id) => touched(Item::Group(id), state),
                 Action::OpenPinnedExtension(index) => touched(Item::Pin(index), state),
-                Action::SidebarSpace if state == ButtonState::HOVERED => touched(Item::AfterTabs, state),
                 Action::ToggleExtensions if state == ButtonState::HOVERED => touched(Item::AfterPins, state),
                 Action::TileEdge(index) => touched(Item::TileEdge(index), state),
                 Action::TilePlace(place) if state == ButtonState::HOVERED => touched(Item::Tile(place), state),

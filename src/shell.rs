@@ -4122,6 +4122,11 @@ fn build(window: &Window) -> Ui {
     let tiles = TileViews::new(window);
     let beside_tabs = sensor();
     let backdrop_overlay = overlay(window, View::from(&backdrop), false);
+    // CEF only accepts this kind of page before all others, and the sidebar has one.
+    let chrome = handlers::create_view(BLANK, RuntimeStyle::CHROME).expect("CEF could not create a page");
+    chrome.set_visible(0);
+    let chrome_tile = Tile::new(&pages);
+    chrome_tile.pages.add_child_view(Some(&mut View::from(&chrome)));
     let sidebar_overlay = overlay(window, View::from(&sidebar), false);
     let group_editor = Editor::new(window);
 
@@ -4225,12 +4230,6 @@ fn build(window: &Window) -> Ui {
     glyphs.extend(find.glyphs());
     glyphs.extend(extension_rows.iter().map(|row| (row.pin.clone(), paint::PIN)));
     glyphs.extend(download_rows.iter().map(|row| (row.remove.clone(), paint::CLOSE)));
-
-    // CEF only accepts this kind of page before all others.
-    let chrome = handlers::create_view(BLANK, RuntimeStyle::CHROME).expect("CEF could not create a page");
-    chrome.set_visible(0);
-    let chrome_tile = Tile::new(&pages);
-    chrome_tile.pages.add_child_view(Some(&mut View::from(&chrome)));
 
     let ui = Ui {
         chrome,

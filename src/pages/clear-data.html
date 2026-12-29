@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; img-src data:">
+<title>Clear Browsing Data</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+  fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+  fieldset:disabled .row { opacity: .5; }
+  fieldset :disabled { cursor: default; }
+  section { padding-bottom: 32px; }
+  section:last-of-type { min-height: 0; }
+  .size { flex: none; max-width: 220px; }
+  .main { padding: 8px 16px; background: var(--accent); color: var(--on-accent); }
+  .main:hover { background: var(--accent); opacity: .9; }
+  .main:disabled { background: var(--field); color: var(--quiet); opacity: 1; }
+  footer { display: flex; align-items: center; flex-direction: row-reverse; gap: 24px; min-height: 60px; }
+  [role=status] { flex: 1; min-width: 0; }
+  progress {
+    appearance: none; display: block; width: 100%; height: 4px; margin-top: 8px; border: 0; border-radius: 2px;
+    overflow: hidden; background: var(--field);
+  }
+  progress::-webkit-progress-bar { background: var(--field); }
+  progress::-webkit-progress-value { background: var(--accent); }
+  [hidden] { display: none; }
+  dialog {
+    width: min(440px, calc(100vw - 48px)); padding: 24px; border: 1px solid var(--line); border-radius: 16px;
+    background: var(--page); color: var(--text);
+  }
+  dialog::backdrop { background: #0006; }
+  dialog p { margin: 0 0 8px; }
+  dialog form { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; }
+  dialog .action { padding: 8px 16px; }
+</style>
+<nav aria-label="Clear Browsing Data"><h1>Clear Browsing Data</h1></nav>
+<main>
+  <fieldset aria-label="Data to Delete">
+    <section id="when"></section>
+    <section id="what"><h2>Data to Delete</h2></section>
+  </fieldset>
+  <footer>
+    <button class="main" id="delete"></button>
+    <div role="status"><div id="message"></div></div>
+  </footer>
+</main>
+<dialog aria-labelledby="question">
+  <h2 id="question"></h2>
+  <div id="consequences"></div>
+  <form method="dialog">
+    <button class="action" autofocus>Cancel</button>
+    <button class="main" value="delete"></button>
+  </form>
+</dialog>
+<script src="/page.js"></script>
+<script>
+  const find = selector => document.querySelector(selector);
+  const RANGES = ['Last Hour', 'Last 24 Hours', 'Last 7 Days', 'Last 4 Weeks', 'All Time'];
+  const TYPES = [
+    ['history', 'History', 'Pages you visited are no longer listed or suggested.'],
+    ['cookies', 'Cookies and Site Data',
+      'You’ll be signed out of most sites, including the web apps in the side panel.'],
+    ['cache', 'Cached Files', 'Some sites load more slowly on your next visit.'],
+    ['downloads', 'Download History', 'The list is deleted. The files stay on your computer.'],
+    ['sites', 'Site Settings', 'Sites ask again before they use your camera or microphone.'],
+    ['forms', 'Saved Form Data', 'Text you typed into forms is no longer suggested.'],
+  ];
+  const fieldset = find('fieldset');
+  const button = find('#delete');
+  const dialog = find('dialog');
+  const message = find('#message');
+  const progress = add(find('[role=status]'), 'progress');
+  progress.setAttribute('aria-label', 'Progress');
+  progress.hidden = true;
+  const names = new Intl.ListFormat('en', { type: 'conjunction' });
+  let run;
+
+  const when = row(find('#when'), 'label', '', 'Time Range', 'Older data stays.');
+  const range = add(when, 'select');
+  range.autocomplete = 'off';
+  range.setAttribute('aria-label', 'Time Range');
+  RANGES.forEach(name => add(range, 'option', '', name));
+
+  const types = TYPES.map(([key, name, note]) => {
+    const element = row(find('#what'), 'label', '', name, note);
+    const size = add(element, 'div', 'note url size', '…');
+    const input = add(element, 'input');
+    Object.assign(input, { type: 'checkbox', autocomplete: 'off', checked: key === 'cache' });
+    input.setAttribute('role', 'switch');
+    input.setAttribute('aria-label', name);
+    const described = element.querySelector('.text .note');
+    described.id = 'note-' + key;
+    size.id = 'size-' + key;
+    input.setAttribute('aria-describedby', `${described.id} ${size.id}`);
+    input.onchange = () => { message.textContent = ''; update(); };
+    return { key, name, note, size, input };
+  });
+  const chosen = () => types.filter(type => type.input.checked);
+  const period = () => range.value === 'All Time' ? '' : ` from the ${range.value.toLowerCase()}`;
+
+  const update = () => {
+    const picked = chosen();
+    button.textContent = picked.length === 1 ? `Delete ${picked[0].name}` : 'Delete Selected Data';
+    button.disabled = !!run || !picked.length;
+    fieldset.disabled = !!run;
+    progress.hidden = !run;
+    when.querySelector('.note').textContent = period() ? 'Older data stays.' : 'Everything is deleted, however old.';
+  };
+  const measure = () => {
+    types.forEach(type => { type.size.textContent = '…'; });
+    send('list', range.selectedIndex);
+  };
+  range.onchange = () => { message.textContent = ''; update(); measure(); };
+
+  button.onclick = () => {
+    const picked = chosen();
+    find('#question').textContent = `${button.textContent}?`;
+    dialog.querySelector('.main').textContent = button.textContent;
+    const consequences = find('#consequences');
+    consequences.replaceChildren();
+    const say = text => add(consequences, 'p', '', text);
+    say(`This deletes ${names.format(picked.map(type => type.name))}${period()}.`);
+    if (picked.some(type => type.key === 'history') && period()) {
+      say('Earlier visits to the same pages on the same day are deleted too.');
+    }
+    if (picked.some(type => type.key === 'cookies')) say(TYPES[1][2]);
+    say('You can’t undo this.');
+    dialog.returnValue = '';
+    dialog.showModal();
+  };
+  dialog.onclose = () => {
+    if (dialog.returnValue !== 'delete') return;
+    const picked = chosen();
+    run = { start: Date.now(), deleted: [], rest: picked.filter(type => type.key !== 'history') };
+    if (picked.length > run.rest.length) {
+      run.now = picked.slice(0, 1);
+      message.textContent = 'Deleting History… Keep this page open.';
+      send('history', run.start, range.selectedIndex);
+    } else {
+      deleteRest();
+    }
+    update();
+  };
+  const deleteRest = () => {
+    run.now = run.rest;
+    run.rest = [];
+    progress.removeAttribute('value');
+    message.textContent = `Deleting ${names.format(run.now.map(type => type.name))}…`;
+    send('data', run.start, range.selectedIndex, ...run.now.map(type => type.key));
+  };
+  const finish = text => {
+    run = undefined;
+    message.textContent = text;
+    update();
+    button.focus();
+    measure();
+  };
+
+  window.show = answer => {
+    if (answer.sizes) {
+      if (answer.range !== range.selectedIndex) return;
+      types.forEach(({ key, size }) => {
+        // Chromium only says “Other data” about forms, whatever there is.
+        size.textContent = key === 'forms' ? '' : answer.sizes[key] ?? '';
+        size.title = size.textContent;
+      });
+      return;
+    }
+    // Every tab with this page gets the answers.
+    if (answer.start !== run?.start) return;
+    if (answer.found) {
+      if (answer.found >= run.found) return failed('The history does not get shorter.');
+      run.found = answer.found;
+      run.total ??= answer.found;
+      progress.max = run.total;
+      progress.value = run.total - answer.found;
+      send('history', run.start, range.selectedIndex);
+      return;
+    }
+    run.deleted.push(...run.now);
+    if (run.rest.length) deleteRest();
+    else finish(`Deleted ${names.format(run.deleted.map(type => type.name))}${period()}.`);
+  };
+  window.failed = error => {
+    console.error(error);
+    if (!run) {
+      types.forEach(type => { type.size.textContent = ''; });
+      return;
+    }
+    const done = run.deleted.length ? `${names.format(run.deleted.map(type => type.name))} deleted. ` : '';
+    finish(`${done}Couldn’t delete ${names.format([...run.now, ...run.rest].map(type => type.name))}. Try again.`);
+  };
+
+  update();
+  document.body.className = 'ready';
+</script>

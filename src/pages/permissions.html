@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; img-src data:">
+<title>Site Permissions</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+  main { padding-top: 0; }
+  header { position: sticky; top: 0; z-index: 2; padding: 38px 0 24px; background: var(--page); }
+  input {
+    font: inherit; color: inherit; background: var(--field); border: 0; border-radius: 18px;
+    width: 100%; height: 36px; padding: 0 16px;
+  }
+  section { scroll-margin-top: 98px; }
+  #sites { min-height: 0; }
+  .site { margin-bottom: 24px; }
+  .site > :first-child { display: flex; align-items: center; gap: 12px; padding-bottom: 10px; }
+  h3 { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; font-size: 14px; font-weight: 600; }
+  .row { min-height: 52px; padding: 7px 0; }
+  .all { padding: 7px 12px; margin-left: -12px; color: var(--quiet); }
+  .action:hover { background: var(--hover); }
+  #defaults > .note { margin: 0; padding-bottom: 12px; }
+  dialog {
+    width: 400px; max-width: calc(100vw - 48px); padding: 24px; border: 1px solid var(--line); border-radius: 16px;
+    background: var(--page); color: var(--text);
+  }
+  dialog::backdrop { background: #0006; }
+  dialog h2 { overflow-wrap: anywhere; }
+  dialog p { margin: 0 0 24px; }
+  dialog div { display: flex; justify-content: flex-end; gap: 8px; }
+  dialog .confirm { background: var(--accent); color: var(--on-accent); }
+</style>
+<nav aria-label="Site Permissions"><h1>Site Permissions</h1></nav>
+<main>
+  <header><input type="search" aria-label="Search Sites" placeholder="Search Sites"></header>
+  <p id="status" class="note" role="status">Loading permissions…</p>
+  <div id="content" hidden>
+    <section id="sites"><h2>Sites</h2><div></div></section>
+    <section id="defaults">
+      <h2>Defaults</h2>
+      <p class="note">These apply to every site without its own choice above.</p>
+      <div></div>
+    </section>
+  </div>
+</main>
+<dialog aria-labelledby="question" aria-describedby="consequence">
+  <h2 id="question"></h2>
+  <p id="consequence" class="note">All its permissions go back to the defaults, so the site may ask you again.</p>
+  <div>
+    <button class="action" autofocus>Cancel</button>
+    <button class="action confirm">Reset Site</button>
+  </div>
+</dialog>
+<script src="/page.js"></script>
+<script>
+  const [field, status, content, dialog] = ['input', '#status', '#content', 'dialog'].map(s => document.querySelector(s));
+  const [siteList, defaultList] = document.querySelectorAll('section > div');
+  const [cancel, confirm] = dialog.querySelectorAll('button');
+  const names = { allow: 'Allow', block: 'Block', ask: 'Ask' };
+  // Sites that show every permission.
+  const open = new Set();
+  // Rows that were changed here stay, so that arrow keys can pass the default without losing the row.
+  const changed = new Set();
+  let permissions, sites;
+
+  const choice = (parent, key, name, label, options, chosen, choose) => {
+    const element = add(parent, 'label', 'row');
+    add(element, 'div', 'text', name);
+    const select = add(element, 'select');
+    select.dataset.key = key;
+    select.setAttribute('aria-label', label);
+    for (const [value, text] of options) add(select, 'option', '', text).value = value;
+    select.value = chosen;
+    select.onchange = () => choose(select.value);
+  };
+
+  const askToReset = (origin, name) => {
+    document.querySelector('#question').textContent = `Reset ${name}?`;
+    confirm.onclick = () => {
+      dialog.close();
+      open.delete(origin);
+      permissions.forEach(({ kind }) => changed.delete(`${origin} ${kind}`));
+      send('reset', origin);
+    };
+    dialog.showModal();
+  };
+  cancel.onclick = () => dialog.close();
+
+  const listSite = (origin, chosen) => {
+    const name = origin.replace('https://', '');
+    const site = add(siteList, 'div', 'site');
+    const head = add(site, 'div');
+    add(head, 'h3', '', name);
+    const reset = add(head, 'button', 'action', 'Reset Site');
+    reset.dataset.key = 'reset ' + origin;
+    reset.setAttribute('aria-label', `Reset Site ${name}`);
+    reset.onclick = () => askToReset(origin, name);
+    for (const { kind, name: permission, choices, setting } of permissions) {
+      const current = chosen[kind];
+      const key = `${origin} ${kind}`;
+      if (!current && !open.has(origin) && !changed.has(key)) continue;
+      // The value that equals the default only shows if the site has it.
+      const values = choices.filter(value => value !== setting || value === current);
+      if (current && !values.includes(current)) values.push(current);
+      const options = [['default', `${names[setting]} (Default)`], ...values.map(value => [value, names[value] ?? value])];
+      choice(site, key, permission, `${permission} for ${name}`, options, current ?? 'default', value => {
+        changed.add(key);
+        send('set', origin, kind, value);
+      });
+    }
+    const all = add(site, 'button', 'all', open.has(origin) ? 'Show Fewer Permissions' : 'Show All Permissions');
+    all.dataset.key = 'all ' + origin;
+    all.setAttribute('aria-expanded', open.has(origin));
+    all.setAttribute('aria-label', `${all.textContent} for ${name}`);
+    all.onclick = () => {
+      if (!open.delete(origin)) open.add(origin);
+      render();
+    };
+  };
+
+  const render = () => {
+    const focused = document.activeElement.dataset.key;
+    const search = field.value.trim().toLowerCase();
+    const listed = [...new Set([...Object.keys(sites), ...open, ...[...changed].map(key => key.split(' ')[0])])];
+    const found = listed.filter(origin => origin.includes(search));
+    const host = origin => origin.replace(/^https?:\/\/(www\.)?/, '');
+    siteList.replaceChildren();
+    found.sort((a, b) => host(a).localeCompare(host(b))).forEach(origin => listSite(origin, sites[origin] ?? {}));
+    if (!found.length) {
+      const empty = 'Sites appear here after you allow or block something.';
+      add(siteList, 'p', 'note', listed.length ? `No sites match “${field.value.trim()}”.` : empty);
+    }
+    defaultList.replaceChildren();
+    for (const { kind, name, free, setting } of permissions) {
+      const options = [free, 'block'].map(value => [value, names[value]]);
+      choice(defaultList, 'default ' + kind, name, `Default for ${name}`, options, setting,
+        value => send('default', kind, value));
+    }
+    if (focused) {
+      const same = [...content.querySelectorAll('[data-key]')].find(element => element.dataset.key === focused);
+      (same ?? field).focus({ preventScroll: true });
+    }
+  };
+  field.oninput = () => { if (sites) render(); };
+
+  const report = (text = '') => {
+    status.textContent = text;
+    status.hidden = !text;
+    content.hidden = !!text;
+    document.body.className = 'ready';
+  };
+  window.show = answer => {
+    const isFirst = !sites;
+    ({ permissions, sites } = answer);
+    report();
+    if (isFirst) field.focus();
+    render();
+  };
+  window.failed = text => {
+    console.error(text);
+    report('Litura couldn’t read or change the permissions. ');
+    add(status, 'button', 'action', 'Try Again').onclick = () => send('list');
+  };
+
+  for (const section of document.querySelectorAll('section')) {
+    const button = add(document.querySelector('nav'), 'button', '', section.querySelector('h2').textContent);
+    button.onclick = () => section.scrollIntoView();
+  }
+  // A site may have asked for something in the meantime.
+  document.onvisibilitychange = () => { if (!document.hidden) send('list'); };
+  // Without this, a quick answer would make the loading text flash.
+  setTimeout(() => { document.body.className = 'ready'; }, 300);
+</script>

@@ -54,6 +54,18 @@ pub fn percent_encode(text: &str) -> String {
         .collect()
 }
 
+pub fn percent_decode(text: &str) -> String {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [first, tail @ ..] = rest {
+        let code = tail.get(..2).filter(|_| *first == b'%').and_then(|code| std::str::from_utf8(code).ok());
+        let byte = code.and_then(|code| u8::from_str_radix(code, 16).ok());
+        bytes.push(byte.unwrap_or(*first));
+        rest = if byte.is_some() { &tail[2..] } else { tail };
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,6 +89,15 @@ mod tests {
             assert_eq!(to_url(input).as_deref(), Some(expected), "{input}");
         }
         assert_eq!(to_url("  "), None);
+    }
+
+    #[test]
+    fn decodes_what_it_encodes() {
+        for text in ["", "a/b é 🎉 100%", "%41%", "%zz%"] {
+            assert_eq!(percent_decode(&percent_encode(text)), text);
+        }
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%é%4"), "%é%4");
     }
 
     #[test]

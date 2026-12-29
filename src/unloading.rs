@@ -3,6 +3,7 @@
 //! Chromium keeps the tab itself, so it can still go back and forward after a reload. Several pages can share a process,
 //! and only the process knows which ones. So the shell names the idle pages, and the process decides.
 
+use crate::pages;
 use cef::*;
 use std::cell::RefCell;
 
@@ -77,6 +78,10 @@ wrap_app! {
     pub struct RendererApp;
 
     impl App {
+        fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
+            pages::add_scheme(registrar);
+        }
+
         fn render_process_handler(&self) -> Option<RenderProcessHandler> {
             Some(PageProcess::new())
         }

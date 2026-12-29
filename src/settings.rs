@@ -67,35 +67,53 @@ pub enum Choice {
     Appearance(Appearance),
 }
 
-/// Every setting with its options, as the user sees them. The file uses the same names, so renaming one resets it.
-pub const ROWS: [(&str, &[(&str, Choice)]); 4] = [
-    (
-        "Search Engine",
-        &[
+pub struct Row {
+    pub section: &'static str,
+    pub name: &'static str,
+    pub note: &'static str,
+    pub options: &'static [(&'static str, Choice)],
+}
+
+/// Every setting as the user sees it. The file uses the same names and options, so renaming one resets it.
+pub const ROWS: [Row; 4] = [
+    Row {
+        section: "Search",
+        name: "Search Engine",
+        note: "Used when you type a search in the address bar.",
+        options: &[
             ("Google", Choice::Search(Search::Google)),
             ("DuckDuckGo", Choice::Search(Search::DuckDuckGo)),
             ("Brave", Choice::Search(Search::Brave)),
             ("Bing", Choice::Search(Search::Bing)),
         ],
-    ),
-    ("Search Suggestions", &[("On", Choice::Suggest(true)), ("Off", Choice::Suggest(false))]),
-    (
-        "Unload Idle Pages After",
-        &[
-            ("10 Min", Choice::UnloadAfter(Some(10))),
-            ("30 Min", Choice::UnloadAfter(Some(30))),
-            ("2 Hours", Choice::UnloadAfter(Some(120))),
-            ("Never", Choice::UnloadAfter(None)),
-        ],
-    ),
-    (
-        "Appearance",
-        &[
+    },
+    Row {
+        section: "Search",
+        name: "Search Suggestions",
+        note: "Sends what you type to your search engine. Pages from your history show up either way.",
+        options: &[("On", Choice::Suggest(true)), ("Off", Choice::Suggest(false))],
+    },
+    Row {
+        section: "Appearance",
+        name: "Theme",
+        note: "Applies to the browser and to websites that support it.",
+        options: &[
             ("System", Choice::Appearance(Appearance::System)),
             ("Light", Choice::Appearance(Appearance::Light)),
             ("Dark", Choice::Appearance(Appearance::Dark)),
         ],
-    ),
+    },
+    Row {
+        section: "Memory",
+        name: "Unload Idle Pages",
+        note: "Frees the memory of pages you’re not using. Pages that play media or have typed text stay loaded.",
+        options: &[
+            ("After 10 Minutes", Choice::UnloadAfter(Some(10))),
+            ("After 30 Minutes", Choice::UnloadAfter(Some(30))),
+            ("After 2 Hours", Choice::UnloadAfter(Some(120))),
+            ("Never", Choice::UnloadAfter(None)),
+        ],
+    },
 ];
 
 thread_local! {
@@ -131,13 +149,13 @@ impl Settings {
 pub fn load(file: &Path) {
     for line in fs::read_to_string(file).unwrap_or_default().lines() {
         let Some((name, value)) = line.split_once(": ") else { continue };
-        let options = ROWS.iter().filter(|row| row.0 == name).flat_map(|row| row.1);
+        let options = ROWS.iter().filter(|row| row.name == name).flat_map(|row| row.options);
         options.filter(|option| option.0 == value).for_each(|option| choose(option.1));
     }
 }
 
 pub fn save(file: &Path) -> io::Result<()> {
-    let chosen = ROWS.iter().flat_map(|(name, options)| {
+    let chosen = ROWS.iter().flat_map(|Row { name, options, .. }| {
         options.iter().filter(|option| current().has(option.1)).map(move |option| format!("{name}: {}\n", option.0))
     });
     fs::write(file, chosen.collect::<String>())
@@ -153,8 +171,8 @@ mod tests {
         load(&file);
         assert_eq!(current(), DEFAULTS, "a missing file gives the defaults");
 
-        for (_, options) in ROWS {
-            choose(options.last().unwrap().1);
+        for row in ROWS {
+            choose(row.options.last().unwrap().1);
         }
         let chosen = current();
         save(&file).unwrap();

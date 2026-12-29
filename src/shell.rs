@@ -7,7 +7,8 @@ use crate::{
     address,
     apps::{self, App},
     downloads::{Download, State},
-    handlers,
+    handlers, history, internal,
+    pages::{self, Command, ListedApp},
     paint::{self, Glyph, Rounded, fade, mix},
     permissions::Request,
     settings::{self, Choice},
@@ -45,6 +46,8 @@ const IDLE_CHECK_MS: i64 = 5 * 60 * 1000;
 const SUGGESTIONS: usize = 8;
 /// Rows in the list while it shows the history. The last one leads to the rest.
 const HISTORY: usize = 12;
+/// What the history page adds at a time.
+const HISTORY_PAGE: usize = 200;
 const DOWNLOADS: usize = 6;
 const DOWNLOAD_HEIGHT: i32 = 56;
 /// How long the list stays open after the last download finished.
@@ -54,7 +57,6 @@ const SAVE_MS: i64 = 1000;
 const FOCUS_MS: i64 = 100;
 const CARD_WIDTH: i32 = 340;
 const REQUEST_HEIGHT: i32 = 116;
-const SETTINGS_WIDTH: i32 = 480;
 /// Keeps a click that was meant for the page from allowing something.
 const UNREAD: Duration = Duration::from_millis(500);
 /// Saves asking the search engine about every single letter.
@@ -98,7 +100,8 @@ enum Action {
     AddApp,
     ReloadApp,
     OpenAppInTab,
-    RemoveApp,
+    RemoveOpenApp,
+    RemoveApp(u32),
     PinTabs,
     PinPanel,
     Resize(Side),
@@ -110,8 +113,9 @@ enum Action {
     ToggleHistory,
     ToggleDownloads,
     CloseDownloads,
-    ToggleSettings,
-    CloseSettings,
+    OpenPage(pages::Page),
+    TakeFocusBack,
+    SendHistory,
     Choose(Choice),
     OpenChromePage(&'static str),
     DropParked,
@@ -134,14 +138,13 @@ const SHIFT: u8 = 1;
 const CTRL: u8 = 2;
 const ALT: u8 = 4;
 
-const SHORTCUTS: [(i32, u8, Action); 12] = [
+const SHORTCUTS: [(i32, u8, Action); 11] = [
     (b'T' as i32, CTRL, Action::NewTab),
     (b'W' as i32, CTRL, Action::CloseActiveTab),
     (b'L' as i32, CTRL, Action::EditAddress),
     (b'R' as i32, CTRL, Action::Reload),
     (b'H' as i32, CTRL, Action::ToggleHistory),
-    (VK_COMMA, CTRL, Action::ToggleSettings),
-    (VK_ESCAPE, 0, Action::CloseSettings),
+    (VK_COMMA, CTRL, Action::OpenPage(pages::Page::Settings)),
     (VK_F5, 0, Action::Reload),
     (VK_TAB, CTRL, Action::NextTab),
     (VK_TAB, CTRL | SHIFT, Action::PreviousTab),
@@ -525,8 +528,6 @@ struct Ui {
     /// The one page that can show what `address::needs_chrome`. It stays when its tab closes.
     chrome: BrowserView,
     settings_pill: Rc<Pill>,
-    setting_options: Vec<(Choice, Rc<Pill>)>,
-    settings_card: Card,
     request_site: LabelButton,
     request_wish: LabelButton,
     request_card: Card,
@@ -582,8 +583,11 @@ struct Shell {
     /// Closed pages whose downloads still run. Without its page, CEF no longer reports on a download.
     parked: Vec<(Panel, BrowserView)>,
     downloads_open: Motion,
-    show_settings: bool,
-    settings_open: Motion,
+    /// What the settings page last got.
+    sent_settings: Rc<str>,
+    /// What the history page searches for, and how much it lists.
+    history_search: String,
+    history_length: usize,
     requests: Vec<Request>,
     /// The request on screen, and since when.
     shown_request: Option<(Request, Instant)>,
@@ -729,6 +733,38 @@ impl Shell {
         })
     }
 
+    fn setting_rows(&self) -> Vec<pages::Row<Action>> {
+        let layout = [
+            (
+                "Pin Tabs",
+                "Keeps the tabs open beside the page. When this is off, they open when you point at them.",
+                self.pinned.tabs,
+                Action::PinTabs,
+            ),
+            (
+                "Pin Side Panel",
+                "Shows web apps beside the page. When this is off, they float over it.",
+                self.pinned.panel,
+                Action::PinPanel,
+            ),
+            ("Show Side Panel", "The bar on the right with your web apps.", !self.rail_hidden, Action::ToggleRail),
+        ];
+        let layout = layout.map(|(name, note, on, toggle)| pages::Row {
+            section: "Appearance",
+            name,
+            note,
+            options: vec![("On", toggle, on), ("Off", toggle, !on)],
+        });
+        let choices = settings::ROWS.iter().map(|row| {
+            let option = |(label, choice): &(&'static str, Choice)| {
+                (*label, Action::Choose(*choice), settings::current().has(*choice))
+            };
+            let options = row.options.iter().map(option).collect();
+            pages::Row { section: row.section, name: row.name, note: row.note, options }
+        });
+        choices.chain(layout).collect()
+    }
+
     fn load_layout(&mut self) {
         let names = fs::read_to_string(self.data_dir.join("pinned")).unwrap_or_else(|_| "panel".into());
         self.pinned = Pinned { tabs: names.contains("tabs"), panel: names.contains("panel") };
@@ -788,6 +824,10 @@ impl Page {
 
     fn shows(&self, browser: &Browser) -> bool {
         shows(&self.view, browser)
+    }
+
+    fn is_own(&self, page: pages::Page) -> bool {
+        pages::Page::at(&self.url) == Some(page)
     }
 
     fn is_chrome(&self) -> bool {
@@ -857,6 +897,36 @@ fn load_chrome(view: &BrowserView, url: &str) {
     if let Some(frame) = view.browser().and_then(|browser| browser.main_frame()) {
         frame.load_url(Some(&CefString::from(url)));
     }
+}
+
+pub fn chrome_browser() -> Option<Browser> {
+    SHELL.with_borrow(|shell| shell.ui.as_ref().map(|ui| ui.chrome.clone()))?.browser()
+}
+
+pub fn is_hidden_chrome(browser: &Browser) -> bool {
+    is_chrome_browser(browser) && !SHELL.with_borrow(|shell| shell.active_tab().is_some_and(|tab| tab.page.is_chrome()))
+}
+
+pub fn is_chrome_browser(browser: &Browser) -> bool {
+    chrome_browser().is_some_and(|own| own.identifier() == browser.identifier())
+}
+
+pub fn take_focus_back() {
+    later(Action::TakeFocusBack, 0);
+}
+
+/// Frees the memory of the hidden page once no page of our own needs it.
+pub fn rest_chrome() {
+    let Some((shell, ui)) = snapshot() else { return };
+    let needed = |tab: &Tab| tab.page.is_chrome() || pages::Page::at(&tab.page.url).is_some();
+    if internal::is_done() && !shell.tabs.iter().any(needed) {
+        load_chrome(&ui.chrome, BLANK);
+    }
+}
+
+/// What the user has open in Chromium's own kind of page.
+pub fn chrome_tab_url() -> Option<String> {
+    SHELL.with_borrow(|shell| shell.tabs.iter().find(|tab| tab.page.is_chrome()).map(|tab| tab.page.url.clone()))
 }
 
 pub fn open_tab_later(url: String) {
@@ -970,6 +1040,7 @@ fn drop_tab(id: u32) {
         load_chrome(&ui.chrome, BLANK);
     } else {
         discard(&ui.pages, tab.page);
+        rest_chrome();
     }
     render();
 }
@@ -1030,6 +1101,7 @@ pub fn page_url(browser: &Browser, url: String) {
             page.set_url(url);
         }
     });
+    rest_chrome();
     render();
     let editing = SHELL.with_borrow(|shell| shell.ui.as_ref().is_some_and(|ui| ui.address.has_focus() != 0));
     if !editing {
@@ -1185,11 +1257,11 @@ fn add_app() {
     render();
 }
 
-fn remove_app() {
+fn remove_app(id: u32) {
     let Some((shell, ui)) = snapshot() else {
         return;
     };
-    let Some(app) = shell.opened_app() else {
+    let Some(app) = shell.apps.iter().find(|app| app.id == id) else {
         return;
     };
     drop_app(app.id);
@@ -1371,23 +1443,121 @@ fn toggle_history() {
     render();
 }
 
-fn toggle_settings() {
-    if SHELL.with_borrow(|shell| shell.show_settings) {
-        close_settings();
-        return;
+fn open_own_page(page: pages::Page) {
+    let Some((shell, _)) = snapshot() else { return };
+    if let Some(tab) = shell.tabs.iter().find(|tab| tab.page.is_own(page)) {
+        select_tab(tab.id);
+    } else if shell.active_tab().is_some_and(|tab| tab.page.url == BLANK) {
+        open_url(page.url().into());
+        show_address();
+    } else {
+        open_tab(page.url(), true);
     }
-    show_address();
-    update(|shell| {
-        shell.show_downloads = false;
-        shell.show_settings = true;
-    });
-    render();
 }
 
-fn close_settings() {
-    update(|shell| shell.show_settings = false);
-    render();
-    focus_page();
+pub fn own_page_loaded(browser: &Browser, page: pages::Page) {
+    match page {
+        pages::Page::Settings => {
+            update(|shell| shell.sent_settings = Rc::default());
+            later(Action::Render, 0);
+        }
+        pages::Page::History => {
+            update(|shell| {
+                shell.history_search.clear();
+                shell.history_length = HISTORY_PAGE;
+            });
+            later(Action::SendHistory, 0);
+        }
+        _ => run_command(browser, Command::Ask(page, "list".into(), Vec::new())),
+    }
+}
+
+/// Runs the script in every tab that shows the page.
+fn send(shell: &Shell, page: pages::Page, script: &str) {
+    let browsers = shell.tabs.iter().filter_map(|tab| tab.page.view.browser());
+    for (_, frame) in browsers.filter_map(|browser| pages::shown(&browser)).filter(|(shown, _)| *shown == page) {
+        frame.execute_java_script(Some(&CefString::from(script)), None, 0);
+    }
+}
+
+fn send_history() {
+    let Some((shell, _)) = snapshot() else { return };
+    let profile = shell.data_dir.join("Default");
+    let mut visits = history::visits(&profile, &shell.history_search, shell.history_length + 1);
+    let more = visits.len() > shell.history_length;
+    visits.truncate(shell.history_length);
+    let icons = history::icons(&profile, &visits);
+    send(&shell, pages::Page::History, &pages::history_script(&shell.history_search, &visits, &icons, more));
+}
+
+fn send_settings(shell: &Shell) {
+    if !shell.tabs.iter().any(|tab| tab.page.is_own(pages::Page::Settings)) {
+        return;
+    }
+    let apps = shell.apps.iter().map(|WebApp { id, app, icon, .. }| ListedApp {
+        id: *id,
+        name: app.name.clone(),
+        url: app.url.clone(),
+        icon: icon.as_ref().map(|icon| icon.png.to_vec()),
+    });
+    let script: Rc<str> = pages::settings_script(&shell.setting_rows(), &apps.collect::<Vec<_>>()).into();
+    if update(|shell| std::mem::replace(&mut shell.sent_settings, script.clone())) != script {
+        send(shell, pages::Page::Settings, &script);
+    }
+}
+
+pub fn run_command(browser: &Browser, command: Command) {
+    let action = match command {
+        Command::Ask(page, name, values) => {
+            let Some(script) = page.script(&name, &values) else { return };
+            let browser = browser.clone();
+            internal::ask(script.page, script.code, move |answer| {
+                // JSON is valid JavaScript.
+                let script = match answer {
+                    Ok(json) => format!("window.show?.({json})"),
+                    Err(error) => format!("window.failed?.({error:?})"),
+                };
+                // Only the tab that asked gets the answer, and only if it still shows the page.
+                if let Some((_, frame)) = pages::shown(&browser).filter(|(shown, _)| *shown == page) {
+                    frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
+                }
+            });
+            None
+        }
+        Command::Choose { row, option } => SHELL.with_borrow(|shell| {
+            let rows = shell.setting_rows();
+            let (_, action, chosen) = rows.get(row)?.options.get(option)?;
+            (!chosen).then_some(*action)
+        }),
+        Command::OpenLink(index) => pages::LINKS.get(index).map(|link| Action::OpenChromePage(link.2)),
+        Command::RemoveApp(id) => Some(Action::RemoveApp(id)),
+        Command::SearchHistory(typed) => {
+            update(|shell| {
+                shell.history_search = typed;
+                shell.history_length = HISTORY_PAGE;
+            });
+            Some(Action::SendHistory)
+        }
+        Command::MoreHistory => {
+            update(|shell| shell.history_length += HISTORY_PAGE);
+            Some(Action::SendHistory)
+        }
+        Command::DeleteVisits { page, seen } => {
+            let profile = SHELL.with_borrow(|shell| shell.data_dir.join("Default"));
+            if let Some(url) = history::address(&profile, page) {
+                internal::ask("chrome://history/", pages::delete_script(&url, seen), |answer| {
+                    if let Err(error) = answer {
+                        eprintln!("Could not delete from the history: {error}");
+                    }
+                    later(Action::SendHistory, 0);
+                });
+            }
+            None
+        }
+    };
+    if let Some(action) = action {
+        later(action, 0);
+    }
 }
 
 fn toggle_rail() {
@@ -1630,7 +1800,12 @@ fn run(action: Action) {
         Action::AddApp => add_app(),
         Action::ReloadApp => page(true).iter().for_each(Page::reload),
         Action::OpenAppInTab => page(true).iter().for_each(|page| open_tab(&page.url, true)),
-        Action::RemoveApp => remove_app(),
+        Action::RemoveOpenApp => {
+            if let Some(id) = SHELL.with_borrow(|shell| shell.open_app) {
+                remove_app(id);
+            }
+        }
+        Action::RemoveApp(id) => remove_app(id),
         Action::ToggleRail => toggle_rail(),
         Action::AddressEdited => address_edited(),
         Action::FetchSearches => fetch_searches(),
@@ -1641,18 +1816,23 @@ fn run(action: Action) {
             render();
         }
         Action::CloseDownloads => close_downloads(),
-        Action::ToggleSettings => toggle_settings(),
-        Action::CloseSettings => close_settings(),
+        Action::OpenPage(page) => open_own_page(page),
+        Action::SendHistory => send_history(),
+        Action::TakeFocusBack => {
+            let address = SHELL.with_borrow(|shell| shell.ui.as_ref().map(|ui| ui.address.clone()));
+            let editing = address.filter(|address| address.has_focus() != 0);
+            focus_page();
+            if let Some(address) = editing {
+                address.request_focus();
+            }
+        }
         Action::Choose(choice) => {
             settings::choose(choice);
             SHELL.with_borrow(Shell::save_settings);
             handlers::apply_appearance();
             render();
         }
-        Action::OpenChromePage(url) => {
-            close_settings();
-            open_url(url.into());
-        }
+        Action::OpenChromePage(url) => open_url(url.into()),
         Action::DropParked => drop_parked(),
         Action::OpenDownload(index) => open_download(index),
         Action::RemoveDownload(index) => remove_download(index),
@@ -1715,7 +1895,6 @@ fn frame() {
             | shell.rail_slide.step(share)
             | shell.suggestions_open.step(share)
             | shell.downloads_open.step(share)
-            | shell.settings_open.step(share)
             | shell.request_open.step(share);
         let closed = visible != (shell.panel_visible(), shell.rail_visible());
         let rows_moving = shell.leaving.iter_mut().fold(false, |any, (row, share_left)| {
@@ -1803,9 +1982,6 @@ fn render() {
         shell.suggestions_open.target = suggested as u8 as f32;
         shell.show_downloads &= !shell.downloads.is_empty();
         shell.downloads_open.target = shell.show_downloads as u8 as f32;
-        // These lists open in the same place.
-        shell.show_settings &= !suggested && !shell.show_downloads;
-        shell.settings_open.target = shell.show_settings as u8 as f32;
         let request = shell.visible_request().cloned();
         let same = matches!((&request, &shell.shown_request), (Some(new), Some((old, _))) if new.is_same(old));
         if !same {
@@ -1831,7 +2007,6 @@ fn render() {
         &ui.toggle_rail_pill.view,
         &ui.suggestion_card.view,
         &ui.download_card.view,
-        &ui.settings_card.view,
         &ui.request_card.view,
         &ui.grips[0].view,
         &ui.grips[1].view,
@@ -1863,7 +2038,8 @@ fn render() {
         let active = shell.active == Some(tab.id);
         let name = tab.page.name();
         let icon = tab.page.icon.as_ref().map(|icon| icon.image.clone());
-        let mut icon = icon.or_else(|| paint::glyph(paint::PAGE, theme.foreground));
+        let glyph = pages::Page::at(&tab.page.url).map_or(paint::PAGE, pages::Page::glyph);
+        let mut icon = icon.or_else(|| paint::glyph(glyph, theme.foreground));
         tab.button.set_image(ButtonState::NORMAL, icon.as_mut());
         tab.button.set_accessible_name(Some(&CefString::from(name)));
         tab.button.set_enabled_text_colors(fade(theme.foreground, if tab.page.unloaded { 0.6 } else { 1.0 }));
@@ -1968,10 +2144,8 @@ fn render() {
         row.remove.set_accessible_name(Some(&remove));
         row.remove.set_tooltip_text(Some(&remove));
     }
-    ui.settings_pill.choose(shell.show_settings);
-    for (choice, pill) in &ui.setting_options {
-        pill.choose(settings::current().has(*choice));
-    }
+    ui.settings_pill.choose(shell.active_tab().is_some_and(|tab| tab.page.is_own(pages::Page::Settings)));
+    send_settings(&shell);
     if let Some((request, _)) = &shell.shown_request {
         set_label(&ui.request_site, &request.site);
         set_label(&ui.request_wish, &request.wish);
@@ -2114,13 +2288,6 @@ fn place(shell: &Shell, ui: &Ui) {
     let request = Rect { x: request_x, y: request_y, width: CARD_WIDTH, height: REQUEST_HEIGHT };
     ui.request_card.place(theme, request, shell.request_open);
 
-    let button = ui.settings_pill.view.bounds_in_screen();
-    let x = (button.x - window.x + button.width - SETTINGS_WIDTH).max(GAP);
-    let beside = x >= request_x + CARD_WIDTH || request_x >= x + SETTINGS_WIDTH;
-    let y = if shell.shown_request.is_none() || beside { y } else { request_y + REQUEST_HEIGHT + GAP };
-    let height = (settings::ROWS.len() as i32 + 1) * ROW_HEIGHT + 2 * GAP;
-    ui.settings_card.place(theme, Rect { x, y, width: SETTINGS_WIDTH, height }, shell.settings_open);
-
     for pill in shell.pills() {
         pill.draw(theme);
     }
@@ -2249,23 +2416,6 @@ fn download_row(index: usize) -> DownloadRow {
     DownloadRow { name, status, remove, pill: Rc::new(pill), remove_pill }
 }
 
-fn setting_row(name: &str, options: &[(&str, Choice)]) -> (Panel, Vec<(Choice, Rc<Pill>)>) {
-    let label = card_label(Action::Nothing, Insets { left: 14, ..Default::default() });
-    set_label(&label, name);
-    let options = options.iter().map(|(option, choice)| {
-        let button = button(option, "", Action::Choose(*choice));
-        button.set_accessible_name(Some(&CefString::from(format!("{name}, {option}").as_str())));
-        button.set_insets(Some(&Insets { left: 12, right: 12, ..Default::default() }));
-        (*choice, Pill::around(&button, (0, 2)))
-    });
-    let options: Vec<_> = options.collect();
-    let children = options.iter().map(|(_, pill)| (View::from(&pill.view), 0));
-    let children: Vec<_> = [(View::from(&label), 1)].into_iter().chain(children).collect();
-    let row = panel(None);
-    stack(&row, true, Insets { right: GAP, ..Default::default() }, 2, &children);
-    (row, options)
-}
-
 /// Later overlays lie on top. Hiding one and showing it again would also move it to the top.
 fn overlay(window: &Window, mut view: View, takes_focus: bool) -> OverlayController {
     let overlay = window
@@ -2290,7 +2440,7 @@ fn build(window: &Window) -> Ui {
         Rc::new(Pill { is_field: true, ..Pill::new(panel(None), View::from(&address), &[], (0, 0), BUTTON_SIZE / 2) });
     let downloads = button_with_name("Downloads", Action::ToggleDownloads);
     let downloads_pill = Pill::around(&downloads, (0, 0));
-    let settings = button_with_name("Settings", Action::ToggleSettings);
+    let settings = button_with_name("Settings", Action::OpenPage(pages::Page::Settings));
     let settings_pill = Pill::around(&settings, (0, 0));
     let toggle_rail_room = panel(Some(BUTTON_SIZE));
     let toolbar = panel(None);
@@ -2321,7 +2471,7 @@ fn build(window: &Window) -> Ui {
     let reload_app = button_with_name("Reload App", Action::ReloadApp);
     let open_in_tab = button_with_name("Open in New Tab", Action::OpenAppInTab);
     let pin_panel = button_with_name("Pin Panel", Action::PinPanel);
-    let remove_app = button("Remove", "Remove App", Action::RemoveApp);
+    let remove_app = button("Remove", "Remove App", Action::RemoveOpenApp);
     let [reload_app_pill, open_in_tab_pill, pin_panel_pill, remove_app_pill] =
         [&reload_app, &open_in_tab, &pin_panel, &remove_app].map(|button| Pill::around(button, (0, 0)));
     let panel_header = panel(None);
@@ -2473,19 +2623,6 @@ fn build(window: &Window) -> Ui {
     stack(&stacked_rows, false, Insets { top: GAP / 2, bottom: GAP / 2, ..none() }, 0, &rows);
     let download_card = Card::new(window, &stacked_rows, false);
 
-    let setting_rows = settings::ROWS.map(|(name, options)| setting_row(name, options));
-    let links = [("Extensions", "chrome://extensions"), ("More Settings", "chrome://settings")];
-    let link_pills = links.map(|(name, url)| Pill::around(&button(name, "", Action::OpenChromePage(url)), (0, 2)));
-    let link_row = panel(None);
-    let even_children = link_pills.each_ref().map(|pill| (View::from(&pill.view), 1));
-    stack(&link_row, true, Insets { left: GAP, right: GAP, ..none() }, GAP, &even_children);
-    let mut rows: Vec<(View, i32)> = setting_rows.iter().map(|(row, _)| (View::from(row), 1)).collect();
-    rows.push((View::from(&link_row), 1));
-    let stacked_rows = panel(None);
-    stack(&stacked_rows, false, Insets { top: GAP, bottom: GAP, ..none() }, 0, &rows);
-    let settings_card = Card::new(window, &stacked_rows, false);
-    let setting_options: Vec<(Choice, Rc<Pill>)> = setting_rows.into_iter().flat_map(|(_, options)| options).collect();
-
     let mut pills = vec![
         new_tab_pill,
         back_pill,
@@ -2507,8 +2644,6 @@ fn build(window: &Window) -> Ui {
     ];
     pills.extend(suggestion_rows.iter().map(|row| row.pill.clone()));
     pills.extend(download_rows.iter().flat_map(|row| [row.pill.clone(), row.remove_pill.clone()]));
-    pills.extend(link_pills);
-    pills.extend(setting_options.iter().map(|(_, pill)| pill.clone()));
     let mut glyphs = vec![
         (new_tab.clone(), paint::PLUS),
         (back.clone(), paint::BACK),
@@ -2553,8 +2688,6 @@ fn build(window: &Window) -> Ui {
         download_rows,
         download_card,
         settings_pill,
-        setting_options,
-        settings_card,
         request_site,
         request_wish,
         request_card,
@@ -2734,7 +2867,6 @@ wrap_textfield_delegate! {
             }
             match event.windows_key_code {
                 VK_RETURN => address_entered(),
-                VK_ESCAPE if SHELL.with_borrow(|shell| shell.show_settings) => close_settings(),
                 VK_ESCAPE => address_escaped(),
                 VK_DOWN => choose_suggestion(1),
                 VK_UP => choose_suggestion(-1),
@@ -2809,10 +2941,6 @@ wrap_window_delegate! {
 
         fn on_accelerator(&self, _window: Option<&mut Window>, command_id: i32) -> i32 {
             let Some((_, _, action)) = SHORTCUTS.get(command_id as usize) else { return 0 };
-            // Otherwise pages would never get this key.
-            if *action == Action::CloseSettings && !SHELL.with_borrow(|shell| shell.show_settings) {
-                return 0;
-            }
             later(*action, 0);
             1
         }

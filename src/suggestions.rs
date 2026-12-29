@@ -2,6 +2,7 @@
 
 use crate::{
     address,
+    pages::Page,
     settings::{self, Search},
     shell,
 };
@@ -11,8 +12,7 @@ use std::{cell::RefCell, path::Path, rc::Rc};
 
 const FROM_HISTORY: usize = 4;
 const RECENT: usize = 100;
-/// Chromium's own page, which can also delete.
-pub const ALL_HISTORY: &str = "chrome://history";
+pub const ALL_HISTORY: &str = Page::History.url();
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Suggestion {
@@ -56,15 +56,15 @@ pub fn recent(history: &Path, typed: &str) -> Vec<Suggestion> {
     read(history, |database| find_recent(database, typed))
 }
 
-fn read(history: &Path, find: impl FnOnce(&Connection) -> rusqlite::Result<Vec<Suggestion>>) -> Vec<Suggestion> {
-    // Chromium keeps its database locked. Reading it as immutable ignores the lock, so a read during a write can fail.
-    let uri = format!("file:{}?immutable=1", address::percent_encode(&history.to_string_lossy()));
+pub fn read<T>(file: &Path, find: impl FnOnce(&Connection) -> rusqlite::Result<Vec<T>>) -> Vec<T> {
+    // Chromium keeps its databases locked. Reading it as immutable ignores the lock, so a read during a write can fail.
+    let uri = format!("file:{}?immutable=1", address::percent_encode(&file.to_string_lossy()));
     Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
         .and_then(|database| find(&database))
         .unwrap_or_default()
 }
 
-fn has_words(words: &[&str]) -> String {
+pub fn has_words(words: &[&str]) -> String {
     " AND instr(lower(url || ' ' || title), ?) > 0".repeat(words.len())
 }
 
@@ -76,7 +76,7 @@ fn find_recent(database: &Connection, typed: &str) -> rusqlite::Result<Vec<Sugge
         "WITH pages AS (
              SELECT url, title, last_visit_time,
                     datetime(last_visit_time / 1000000 - 11644473600, 'unixepoch', 'localtime') AS visited
-             FROM urls WHERE hidden = 0{})
+             FROM urls WHERE hidden = 0 AND url NOT LIKE 'litura:%'{})
          SELECT url, title, iif(date(visited) = date('now', 'localtime'), strftime('%H:%M', visited), date(visited))
          FROM pages ORDER BY last_visit_time DESC LIMIT {RECENT}",
         has_words(&words)
@@ -101,7 +101,7 @@ fn find(database: &Connection, typed: &str) -> rusqlite::Result<Vec<Suggestion>>
     }
     let searches = [Search::Google, Search::DuckDuckGo, Search::Brave, Search::Bing].map(Search::results);
     let mut query = database.prepare(&format!(
-        "SELECT url, title FROM urls WHERE hidden = 0{}{}
+        "SELECT url, title FROM urls WHERE hidden = 0 AND url NOT LIKE 'litura:%'{}{}
          ORDER BY instr(replace(lower(url), '://www.', '://'), '://' || ?) > 0 DESC,
                   visit_count DESC, last_visit_time DESC
          LIMIT {FROM_HISTORY}",
@@ -189,6 +189,7 @@ mod tests {
                      ('https://rust.example/', 'Rust', 13300000000000001, 0),
                      ('https://www.rust.example/', 'Rust', 13300000000000002, 0),
                      ('https://hidden.example/', 'Rust', 13300000000000003, 1),
+                     ('litura://settings/', 'Settings', 13300000000000004, 0),
                      ('https://new.example/', 'New', (unixepoch() + 11644473600) * 1000000, 0);",
             )
             .unwrap();

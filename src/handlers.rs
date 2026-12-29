@@ -1,7 +1,8 @@
 //! What CEF tells us about pages, forwarded to the shell.
 
 use crate::{
-    address, downloads::PageDownloads, permissions::PagePermissions, settings, settings::Appearance, shell, unloading,
+    address, downloads::PageDownloads, internal, pages, permissions::PagePermissions, settings, settings::Appearance,
+    shell, unloading,
 };
 use cef::*;
 use std::cell::Cell;
@@ -102,6 +103,9 @@ wrap_client! {
         }
         fn permission_handler(&self) -> Option<PermissionHandler> {
             Some(PagePermissions::new())
+        }
+        fn focus_handler(&self) -> Option<FocusHandler> {
+            Some(PageFocus::new())
         }
     }
 }
@@ -236,6 +240,24 @@ wrap_life_span_handler! {
     }
 }
 
+wrap_focus_handler! {
+    struct PageFocus;
+
+    impl FocusHandler {
+        /// Chromium's page takes the focus when it loads, even while it's hidden and only answers questions.
+        fn on_set_focus(&self, browser: Option<&mut Browser>, _source: FocusSource) -> i32 {
+            browser.is_some_and(|browser| shell::is_hidden_chrome(browser)) as _
+        }
+
+        /// It also takes it when the window becomes active, and then nothing asks first.
+        fn on_got_focus(&self, browser: Option<&mut Browser>) {
+            if browser.is_some_and(|browser| shell::is_hidden_chrome(browser)) {
+                shell::take_focus_back();
+            }
+        }
+    }
+}
+
 wrap_display_handler! {
     struct PageDisplay;
 
@@ -295,8 +317,17 @@ wrap_load_handler! {
             shell::navigation_changed();
         }
 
+        fn on_load_end(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _status: i32) {
+            let Some(browser) = browser.filter(|_| frame.is_some_and(|frame| frame.is_main() != 0)) else { return };
+            internal::page_loaded(browser);
+            if let Some((page, _)) = pages::shown(browser) {
+                shell::own_page_loaded(browser, page);
+            }
+        }
+
         fn on_load_start(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _type: TransitionType) {
             if let (Some(browser), Some(frame)) = (browser, frame) && frame.is_main() != 0 {
+                internal::page_loading(browser);
                 shell::page_left(browser);
             }
         }
@@ -327,17 +358,21 @@ wrap_request_handler! {
     struct PageRequests;
 
     impl RequestHandler {
-        /// Websites from the history belong in normal tabs.
+        /// Websites from Chromium's own pages belong in normal tabs.
         fn on_before_browse(
             &self,
             browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             request: Option<&mut Request>,
             _user_gesture: i32,
-            _is_redirect: i32,
+            is_redirect: i32,
         ) -> i32 {
             let (Some(browser), Some(frame), Some(request)) = (browser, frame, request) else { return 0 };
             let url = CefString::from(&request.url()).to_string();
+            // Only a website redirects there.
+            if is_redirect != 0 && pages::Page::at(&url).is_some() {
+                return 1;
+            }
             let leaves_chrome = frame.is_main() != 0 && is_chrome(browser) && address::is_web(&url);
             if leaves_chrome {
                 shell::open_tab_later(url);

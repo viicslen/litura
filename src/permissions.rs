@@ -1,5 +1,4 @@
-//! What pages may only do after the user allows it. Chromium remembers the answers, and lists them under
-//! chrome://settings/content.
+//! What pages may only do after the user allows it. Chromium remembers the answers, and litura://permissions shows them.
 
 use crate::{address, shell};
 use cef::{
@@ -16,6 +15,7 @@ const DEVICES: [(u32, ContentSettingTypes); 2] =
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 
 /// Pages can't get anything that isn't listed here.
+/// Location is missing because Chromium needs a Google key to find it.
 const PROMPTS: [(prompt, &str); 14] = [
     (prompt::CEF_PERMISSION_TYPE_CAMERA_STREAM, "use your camera"),
     (prompt::CEF_PERMISSION_TYPE_MIC_STREAM, "use your microphone"),
@@ -172,7 +172,12 @@ wrap_permission_handler! {
             requested_permissions: u32,
             callback: Option<&mut PermissionPromptCallback>,
         ) -> i32 {
-            let (Some(callback), Some(wish)) = (callback, prompt_wish(requested_permissions)) else { return 0 };
+            let Some(callback) = callback else { return 0 };
+            let Some(wish) = prompt_wish(requested_permissions) else {
+                // Without an answer, the page and its next requests would wait forever.
+                callback.cont(PermissionRequestResult::DISMISS);
+                return 1;
+            };
             ask(browser, requesting_origin, &wish, Callback::Prompt(callback.clone(), prompt_id))
         }
 

@@ -2,6 +2,9 @@ mod address;
 mod apps;
 mod downloads;
 mod handlers;
+mod history;
+mod internal;
+mod pages;
 mod paint;
 mod permissions;
 mod settings;
@@ -18,6 +21,10 @@ wrap_app! {
     }
 
     impl App {
+        fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
+            pages::add_scheme(registrar);
+        }
+
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
             Some(ProcessHandler::new(self.data_dir.clone()))
         }
@@ -41,6 +48,7 @@ wrap_browser_process_handler! {
                 .unwrap_or_else(|| shell::BLANK.into());
             settings::load(&self.data_dir.join("settings"));
             handlers::apply_appearance();
+            pages::serve();
             shell::open_window(self.data_dir.clone(), url);
         }
     }

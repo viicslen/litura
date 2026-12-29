@@ -106,7 +106,7 @@ Chromium's main pages are replaced by lighter ones. They show and change the sam
 
 ## Install
 
-Litura is a Nix package for Linux on x86-64. The repository is private, so Nix needs a GitHub token in `access-tokens`, or your SSH key with the address `git+ssh://git@github.com/viicslen/litura`.
+Litura is a Nix package for Linux on x86-64.
 
 Add it to the inputs of your NixOS or Home Manager flake:
 

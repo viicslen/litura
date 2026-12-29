@@ -60,7 +60,7 @@ fn main() {
     let data_dir = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").expect("HOME is not set")).join(".local/share"))
-        .join("rust-browser");
+        .join("litura");
     let path = |path: PathBuf| CefString::from(path.to_str().expect("the data directory is not valid UTF-8"));
     let settings = Settings {
         root_cache_path: path(data_dir.clone()),

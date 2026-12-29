@@ -2831,5 +2831,18 @@ wrap_window_delegate! {
         fn window_runtime_style(&self) -> RuntimeStyle {
             RuntimeStyle::CHROME
         }
+
+        fn linux_window_properties(
+            &self,
+            _window: Option<&mut Window>,
+            properties: Option<&mut LinuxWindowProperties>,
+        ) -> i32 {
+            let Some(properties) = properties else { return 0 };
+            let name = CefString::from(env!("CARGO_PKG_NAME"));
+            // The bindings only pass on borrowed text, which a clone is. CEF frees the original.
+            properties.wayland_app_id = name.clone();
+            std::mem::forget(name);
+            1
+        }
     }
 }

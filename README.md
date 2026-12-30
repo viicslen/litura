@@ -35,7 +35,7 @@ Pages from your history come first, then searches from Google, DuckDuckGo, Brave
 </tr>
 </table>
 
-- **Web apps in a side panel.** Claude, ChatGPT, Gemini and NixOS package search are there from the start, and you can add any site. The panel sits beside the page or floats over it.
+- **Web apps in a side panel.** Claude, ChatGPT, Gemini and NixOS package search are there from the start, and you can add any site. Drag their icons to sort them, there or in the settings. The panel sits beside the page or floats over it.
 - **Extensions.** Chrome extensions run, including ad blockers such as uBlock Origin Lite. The puzzle button in the top bar opens their popups. You can pin the ones you use most beside it and drag them into order. A pin shows the extension's badge, such as a count.
 - **Bookmarks.** The star saves a page, and suggestions show it first. You can import bookmarks from another browser.
 - **Passwords.** Litura offers to save them after you sign in, and fills one in when you pick the account.
@@ -88,7 +88,7 @@ Chromium's main pages are replaced by lighter ones. They show and change the sam
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>T</kbd> | Reopen the last closed tab |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>N</kbd> | New private window |
 | <kbd>Ctrl</kbd> <kbd>Tab</kbd> / <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Tab</kbd> | Next or previous tab |
-| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Page Up</kbd> / <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Page Down</kbd> | Move the tab up or down, also into and out of groups, or the focused pinned extension left or right |
+| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Page Up</kbd> / <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Page Down</kbd> | Move the tab up or down, also into and out of groups, or the focused pinned extension left or right, or the focused web app up or down |
 | <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>T</kbd> | Tile the selected tabs, or the tab with the last one you used. Pressed on a tile, it stops tiling it |
 | <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>S</kbd> | Stack the tiles, or show them side by side |
 | <kbd>Ctrl</kbd> <kbd>M</kbd> | Mute or unmute the tab |

@@ -152,6 +152,10 @@ pub enum Command {
     /// To save passwords of this site.
     OfferAgain(String),
     RemoveApp(u32),
+    MoveApp {
+        id: u32,
+        to: usize,
+    },
     OpenDownload {
         id: u32,
         in_folder: bool,
@@ -184,6 +188,7 @@ fn command(page: Page, text: &str) -> Option<Command> {
         "choose" => Some(Command::Choose { row: number()? as usize, option: number()? as usize }),
         "open" => Some(Command::OpenLink(number()? as usize)),
         "remove" => Some(Command::RemoveApp(number()?)),
+        "move" => Some(Command::MoveApp { id: number()?, to: number()? as usize }),
         "search" => Some(Command::SearchHistory(address::percent_decode(parts.next()?))),
         "more" => Some(Command::MoreHistory),
         "delete" => {
@@ -331,10 +336,13 @@ mod tests {
             ("choose/2/1", Some(Command::Choose { row: 2, option: 1 })),
             ("open/0", Some(Command::OpenLink(0))),
             ("remove/17", Some(Command::RemoveApp(17))),
+            ("move/17/2", Some(Command::MoveApp { id: 17, to: 2 })),
             ("search/a%2Fb%20%C3%A9", Some(Command::SearchHistory("a/b é".into()))),
             ("delete/12/1655526401000", Some(Command::DeleteVisits { page: 12, seen: 1655526401000 })),
             ("", None),
             ("choose/2", None),
+            ("move/17", None),
+            ("move/17/-1", None),
             ("remove/-1", None),
             ("remove/x", None),
         ] {

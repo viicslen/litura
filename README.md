@@ -47,6 +47,7 @@ Pages from your history come first, then searches from Google, DuckDuckGo, Brave
 - **Tiled tabs.** Up to four tabs show side by side or below each other. Select them, right-click and choose **Tile Tabs**. You can also drag a tab onto the page, to the place where it should show, or right-click a link and open it in a new tile. Tiled tabs share a box in the tab list, like a group. Drag tabs into or out of it, or use the button in its header to stop tiling. Drag the edge between tiles to resize them, and use the button in the top bar to stack them. Tiles come back together after a restart.
 - **Hardware acceleration.** Pages are drawn and videos decoded on the graphics card, when its driver supports it. NVIDIA cards need `nvidia-vaapi-driver` for videos.
 - **Downloads and permission prompts** in the same style as the rest.
+- **Site security and permissions.** The icon in the address bar is a lock on secure sites and a warning on those that aren't secure. Select it to see what you allowed or blocked for the site, and to reset it.
 - **Light and dark**, following the system or fixed.
 - **Flat or raised.** The page has its own frame, or shares one raised sheet with the top bar.
 - **A top bar that hides.** Choose **Hide Automatically** in the settings to give the page more space. The bar opens over the page when you point at the top edge. <kbd>Ctrl</kbd> <kbd>L</kbd> and <kbd>Ctrl</kbd> <kbd>T</kbd> then show only an address bar over the page. With <kbd>Ctrl</kbd> <kbd>T</kbd>, the new tab opens once you enter an address.

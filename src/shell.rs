@@ -2261,6 +2261,20 @@ fn step_app(step: isize) -> bool {
     true
 }
 
+/// A page hidden in an overlay still catches clicks where it last showed. So the panel first closes around it, except for
+/// one pixel, because CEF doesn't resize a page that is out of sight. `place` opens the panel again.
+fn hide_app(ui: &Ui, page: &Page) {
+    if page.view.is_visible() == 0 {
+        return;
+    }
+    let sliver = GAP + 2;
+    let width = GAP + ui.panel_frame.bounds().width + GAP / 2;
+    ui.panel_overlay.set_bounds(Some(&Rect { width: sliver, ..ui.panel_overlay.bounds() }));
+    ui.panel.set_insets(Some(&Insets { right: sliver - width, ..Default::default() }));
+    ui.panel.layout();
+    page.view.set_visible(0);
+}
+
 /// Unloads an app's page but keeps the app on the rail.
 fn drop_app(id: u32) {
     let Some((_, ui)) = snapshot() else { return };
@@ -2272,6 +2286,7 @@ fn drop_app(id: u32) {
         if let Some(browser) = page.view.browser() {
             page_filling(&browser, false);
         }
+        hide_app(&ui, &page);
         discard(&ui.panel_pages, None, page);
     }
     render();
@@ -3794,6 +3809,8 @@ fn render() {
         gap.set_visible((used && !rail_visible && !shell.bare) as _);
     }
     ui.panel_shape.view.set_visible(!shell.pinned.panel as _);
+    let closed_app = |app: &&WebApp| shell.shown_app != Some(app.id) || !shell.panel_visible();
+    shell.apps.iter().filter(closed_app).filter_map(|app| app.page.as_ref()).for_each(|page| hide_app(&ui, page));
     for app in &shell.apps {
         let shown = shell.shown_app == Some(app.id);
         app.button.set_image(ButtonState::NORMAL, app.icon.as_ref().map(|icon| icon.image.clone()).as_mut());
@@ -3803,8 +3820,8 @@ fn render() {
         if shown {
             set_label(&ui.panel_title, &app.app.name);
         }
-        if let Some(page) = &app.page {
-            page.view.set_visible((shown && shell.panel_visible()) as _);
+        if let Some(page) = app.page.as_ref().filter(|_| shown && shell.panel_visible()) {
+            page.view.set_visible(1);
         }
     }
 

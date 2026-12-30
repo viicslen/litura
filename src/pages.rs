@@ -200,6 +200,7 @@ pub fn shown(browser: &Browser) -> Option<(Page, Frame)> {
 }
 
 pub use downloads::path_script as download_path_script;
+pub use permissions::PERMISSIONS;
 
 /// Deletes all visits to the address on the day of this one.
 pub fn delete_script(url: &str, seen: i64) -> String {

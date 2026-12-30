@@ -1,22 +1,23 @@
 use super::Script;
+use cef::ContentSettingTypes as Kind;
 
-/// Chromium's type, its name here, and what a site can get if it isn't blocked by default.
+/// Chromium's type, its name here, what a site can get if it isn't blocked by default, and CEF's type.
 /// Every type and value was tried: others, such as `protected-content`, end the browser.
-const PERMISSIONS: [(&str, &str, &str); 14] = [
-    ("media-stream-camera", "Camera", "ask"),
-    ("media-stream-mic", "Microphone", "ask"),
-    ("notifications", "Notifications", "ask"),
-    ("clipboard", "Clipboard", "ask"),
-    ("popups", "Pop-ups", "allow"),
-    ("sound", "Sound", "allow"),
-    ("javascript", "JavaScript", "allow"),
-    ("images", "Images", "allow"),
-    ("multiple-automatic-downloads", "Multiple Downloads", "ask"),
-    (FILES, "File Editing", "ask"),
-    ("midi-sysex", "MIDI Devices", "ask"),
-    ("local-fonts", "Installed Fonts", "ask"),
-    ("local-network", "Devices on Your Network", "ask"),
-    ("loopback-network", "Apps on This Computer", "ask"),
+pub const PERMISSIONS: [(&str, &str, &str, Kind); 14] = [
+    ("media-stream-camera", "Camera", "ask", Kind::MEDIASTREAM_CAMERA),
+    ("media-stream-mic", "Microphone", "ask", Kind::MEDIASTREAM_MIC),
+    ("notifications", "Notifications", "ask", Kind::NOTIFICATIONS),
+    ("clipboard", "Clipboard", "ask", Kind::CLIPBOARD_READ_WRITE),
+    ("popups", "Pop-ups", "allow", Kind::POPUPS),
+    ("sound", "Sound", "allow", Kind::SOUND),
+    ("javascript", "JavaScript", "allow", Kind::JAVASCRIPT),
+    ("images", "Images", "allow", Kind::IMAGES),
+    ("multiple-automatic-downloads", "Multiple Downloads", "ask", Kind::AUTOMATIC_DOWNLOADS),
+    (FILES, "File Editing", "ask", Kind::FILE_SYSTEM_WRITE_GUARD),
+    ("midi-sysex", "MIDI Devices", "ask", Kind::MIDI_SYSEX),
+    ("local-fonts", "Installed Fonts", "ask", Kind::LOCAL_FONTS),
+    ("local-network", "Devices on Your Network", "ask", Kind::LOCAL_NETWORK),
+    ("loopback-network", "Apps on This Computer", "ask", Kind::LOOPBACK_NETWORK),
 ];
 /// Chromium asks for each file, so a site can't be allowed in general.
 const FILES: &str = "file-system-write";
@@ -62,7 +63,7 @@ fn change(command: &str, values: &[&str]) -> Option<String> {
 pub fn script(command: &str, values: &[String]) -> Option<Script> {
     let values: Vec<&str> = values.iter().map(String::as_str).collect();
     let change = change(command, &values)?;
-    let known = PERMISSIONS.map(|(kind, name, free)| {
+    let known = PERMISSIONS.map(|(kind, name, free, _)| {
         let choices: &[&str] = if kind == FILES { &["block"] } else { &["allow", "block"] };
         format!("[{kind:?},{name:?},{free:?},{choices:?}],")
     });

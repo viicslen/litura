@@ -1,6 +1,6 @@
 //! What pages may only do after the user allows it. Chromium remembers the answers, and litura://permissions shows them.
 
-use crate::{questions, saving::Offer, shell};
+use crate::{pages::PERMISSIONS, questions, saving::Offer, shell};
 use cef::{
     sys::{cef_media_access_permission_types_t as media, cef_permission_request_types_t as prompt},
     *,
@@ -125,6 +125,31 @@ fn remembered(origin: &str, wanted: u32) -> Option<bool> {
         return Some(false);
     }
     answers.iter().all(|answer| *answer == ContentSettingValues::ALLOW).then_some(true)
+}
+
+/// Whether the site of this address is allowed each of `PERMISSIONS`, or nothing where the default applies.
+pub fn of_site(url: &str) -> [Option<bool>; PERMISSIONS.len()] {
+    let context = request_context_get_global_context();
+    let site = CefString::from(url);
+    PERMISSIONS.map(|(.., kind)| {
+        let context = context.as_ref()?;
+        let value = context.content_setting(Some(&site), Some(&site), kind);
+        if value == context.content_setting(None, None, kind) {
+            return None;
+        }
+        match value {
+            ContentSettingValues::ALLOW => Some(true),
+            ContentSettingValues::BLOCK => Some(false),
+            _ => None,
+        }
+    })
+}
+
+/// Goes back to the default. The index is that in `PERMISSIONS`.
+pub fn reset(url: &str, index: usize) {
+    let Some(context) = request_context_get_global_context() else { return };
+    let site = CefString::from(url);
+    context.set_content_setting(Some(&site), Some(&site), PERMISSIONS[index].3, ContentSettingValues::DEFAULT);
 }
 
 fn media_wish(wanted: u32) -> &'static str {

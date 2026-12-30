@@ -35,6 +35,7 @@ mod find;
 mod groups;
 mod lift;
 mod question;
+mod site;
 mod tab_list;
 mod tiles;
 
@@ -43,6 +44,7 @@ use find::{FindCard, Search};
 use groups::{Editor, Header};
 use lift::Lift;
 use question::QuestionCard;
+use site::SiteCard;
 use tab_list::TabList;
 use tiles::{Tile, TileViews};
 pub use tiles::{can_tile, open_tile, page_focused, tab_beside};
@@ -207,6 +209,9 @@ enum Action {
     OpenExtension(usize),
     OpenPinnedExtension(usize),
     PinExtension(usize),
+    ToggleSite,
+    CheckSite,
+    ResetPermission(usize),
     AskBadges,
     CheckPopup,
     ClosePopup,
@@ -727,6 +732,10 @@ struct Ui {
     find: FindCard,
     star: LabelButton,
     star_pill: Rc<Pill>,
+    /// Shows whether the site is secure until it's pointed at.
+    site_button: LabelButton,
+    site_pill: Rc<Pill>,
+    site: SiteCard,
     /// Holds the tiles of all tabs, side by side.
     pages: Panel,
     /// Of the sheet that the top bar and the page share.
@@ -854,6 +863,9 @@ struct Shell {
     extensions: Vec<Extension>,
     show_extensions: bool,
     extensions_open: Motion,
+    /// Whether the card with the permissions of the active tab's site is open.
+    show_site: bool,
+    site_open: Motion,
     /// In the top bar, except those that are turned off. Name and icon are saved too, so they show before Chromium answers.
     pinned_extensions: Vec<Extension>,
     /// The short texts on the icons of extensions, by id.
@@ -933,6 +945,11 @@ impl Shell {
         self.tabs.iter().find(|tab| Some(tab.id) == self.active)
     }
 
+    /// The address of the active tab, if that shows a website.
+    fn site_url(&self) -> Option<&str> {
+        self.active_tab().map(|tab| tab.page.url.as_str()).filter(|url| address::is_web(url))
+    }
+
     fn is_selected(&self, id: u32) -> bool {
         self.active == Some(id) || self.selected.contains(&id)
     }
@@ -975,6 +992,7 @@ impl Shell {
             || self.prompt.is_some()
             || self.show_downloads
             || self.show_extensions
+            || self.show_site
             || self.popup.is_some()
             || uses_address(ui)
     }
@@ -1290,12 +1308,18 @@ impl Page {
         self.view.browser()?.host()
     }
 
-    fn is_insecure(&self) -> bool {
+    /// Nothing while the page hasn't loaded, or if it comes from this computer without encryption.
+    fn is_secure(&self) -> Option<bool> {
         const CERTIFICATE_ERRORS: u32 = 0xFF00_FFFF;
-        let status = || self.host()?.visible_navigation_entry()?.sslstatus();
-        questions::is_unencrypted(&self.url)
-            || self.url.starts_with("https://")
-                && status().is_some_and(|status| status.cert_status().get_raw() & CERTIFICATE_ERRORS != 0)
+        if questions::is_unencrypted(&self.url) {
+            return Some(false);
+        }
+        let host = self.host().filter(|_| self.url.starts_with("https://"))?;
+        let status = host.visible_navigation_entry()?.sslstatus()?;
+        if status.cert_status().get_raw() & CERTIFICATE_ERRORS != 0 {
+            return Some(false);
+        }
+        (status.is_secure_connection() != 0).then_some(true)
     }
 
     fn shows(&self, browser: &Browser) -> bool {
@@ -1903,6 +1927,7 @@ fn full_screen_changed() {
     let bare = update(|shell| {
         shell.show_downloads = false;
         shell.show_extensions = false;
+        shell.show_site = false;
         shell.bare = shell.full_screen || shell.filling.is_some();
         shell.bare
     });
@@ -3196,6 +3221,9 @@ fn run(action: Action) {
         }
         Action::OpenPinnedExtension(index) => open_pinned_extension(index),
         Action::PinExtension(index) => pin_extension(index),
+        Action::ToggleSite => site::toggle(),
+        Action::CheckSite => site::check(),
+        Action::ResetPermission(index) => site::reset(index),
         Action::AskBadges => ask_pinned_badges(),
         Action::CheckPopup => {
             let left = SHELL.with_borrow(|shell| {
@@ -3217,12 +3245,13 @@ fn run(action: Action) {
         Action::TakeFocusBack => {
             let ui = SHELL.with_borrow(|shell| shell.ui.clone());
             let editing = ui.filter(|ui| ui.address.has_focus() != 0);
-            let (listed, popup) = SHELL.with_borrow(|shell| {
-                (shell.show_extensions, shell.popup.clone().filter(|_| shell.popup_open.target > 0.0))
+            let (listed, site, popup) = SHELL.with_borrow(|shell| {
+                (shell.show_extensions, shell.show_site, shell.popup.clone().filter(|_| shell.popup_open.target > 0.0))
             });
             match popup {
                 Some(popup) => popup.view.request_focus(),
                 None if listed => focus_extensions(),
+                None if site => site::focus(),
                 None => focus_page(),
             }
             if let Some(ui) = editing {
@@ -3343,6 +3372,7 @@ fn frame() {
             | shell.suggestions_open.step(share)
             | shell.downloads_open.step(share)
             | shell.extensions_open.step(share)
+            | shell.site_open.step(share)
             | shell.popup_open.step(share)
             | shell.request_open.step(share)
             | shell.question_open.step(share)
@@ -3461,6 +3491,8 @@ fn render() {
         shell.show_downloads &= !shell.downloads.is_empty();
         shell.downloads_open.target = shell.show_downloads as u8 as f32;
         shell.extensions_open.target = shell.show_extensions as u8 as f32;
+        shell.show_site &= shell.site_url().is_some();
+        shell.site_open.target = shell.show_site as u8 as f32;
         let request = shell.visible_request().cloned();
         let same = matches!((&request, &shell.shown_request), (Some(new), Some((old, _))) if new.is_same(old));
         if !same {
@@ -3573,7 +3605,22 @@ fn render() {
         ui.back.set_enabled(browser.as_ref().map_or(0, |browser| browser.can_go_back()));
         ui.forward.set_enabled(browser.as_ref().map_or(0, |browser| browser.can_go_forward()));
         ui.add_app.set_enabled(address::is_web(&tab.page.url) as _);
-        ui.insecure.set_visible((tab.page.is_insecure() && shell.prompt != Some(Prompt::NewTab)) as _);
+        let is_secure = tab.page.is_secure();
+        ui.insecure.set_visible((is_secure == Some(false) && shell.prompt != Some(Prompt::NewTab)) as _);
+        let (status, name) = match is_secure {
+            Some(true) => (paint::LOCK, "Site Permissions, Secure"),
+            Some(false) => (paint::WARNING, "Site Permissions, Not Secure"),
+            None => (paint::SLIDERS, "Site Permissions"),
+        };
+        let at_rest = if shell.show_site { paint::SLIDERS } else { status };
+        for (state, glyph) in [
+            (ButtonState::NORMAL, at_rest),
+            (ButtonState::HOVERED, paint::SLIDERS),
+            (ButtonState::PRESSED, paint::SLIDERS),
+        ] {
+            ui.site_button.set_image(state, paint::glyph(glyph, theme.foreground).as_mut());
+        }
+        ui.site_button.set_accessible_name(Some(&name.into()));
         // Chromium counts in steps of 20%.
         let percent = tab.page.host().map_or(100, |host| (100.0 * 1.2f64.powf(host.zoom_level())).round() as i32);
         set_label(&ui.zoom, &format!("{percent}%"));
@@ -3591,7 +3638,7 @@ fn render() {
     }
     ui.address_pill.choose(ui.address.has_focus() != 0);
     bookmarks::refresh(&shell.data_dir.join("Default"));
-    let url = shell.active_tab().map(|tab| tab.page.url.as_str()).filter(|url| address::is_web(url));
+    let url = shell.site_url();
     let saved = url.is_some_and(bookmarks::has);
     let star_name = CefString::from(if saved { "Remove Bookmark" } else { "Add Bookmark" });
     let star = paint::glyph(
@@ -3601,7 +3648,12 @@ fn render() {
     ui.star.set_image(ButtonState::NORMAL, star.clone().as_mut());
     ui.star.set_accessible_name(Some(&star_name));
     ui.star.set_tooltip_text(Some(&star_name));
-    ui.star_pill.view.set_visible((url.is_some() && shell.prompt != Some(Prompt::NewTab)) as _);
+    let shows_site = url.is_some() && shell.prompt != Some(Prompt::NewTab);
+    ui.star_pill.view.set_visible(shows_site as _);
+    ui.site_pill.view.set_visible(shows_site as _);
+    ui.site_pill.choose(shell.show_site);
+    ui.address.set_insets(Some(&Insets { left: if shows_site { GAP } else { 14 }, right: 14, ..Default::default() }));
+    ui.site.render(&shell, theme);
     for buttons in &ui.bar_buttons {
         buttons.set_visible(shell.prompt.is_none() as _);
     }
@@ -3912,6 +3964,7 @@ fn place(shell: &Shell, ui: &Ui) {
     let height = (shell.extensions.len().min(EXTENSIONS) as i32 + 1) * ROW_HEIGHT + GAP;
     let list = Rect { x: right - CARD_WIDTH, y, width: CARD_WIDTH, height };
     ui.extension_card.place(theme, list, shell.extensions_open);
+    ui.site.place(theme, address.x - window.x, y, shell.site_open);
     let button = shell.popup_button().and_then(|index| ui.pinned_extensions.get(index));
     let button = button.map_or(&ui.extensions_pill, |(_, pill)| pill).view.bounds_in_screen();
     let right = button.x - window.x + button.width;
@@ -4125,14 +4178,20 @@ fn build(window: &Window) -> Ui {
     let [back_pill, forward_pill, reload_pill] = [&back, &forward, &reload].map(|button| Pill::around(button, (0, 0)));
     let address = textfield_create(Some(&mut AddressBar::new())).expect("CEF could not create the address bar");
     address.set_accessible_name(Some(&CefString::from("Address and Search")));
-    address.set_insets(Some(&Insets { left: 14, right: 14, ..Default::default() }));
-    let insecure = card_label(Action::Nothing, Insets { left: 14, ..none() });
+    let insecure = card_label(Action::Nothing, Insets { left: GAP, right: 8, ..none() });
     set_label(&insecure, "Not Secure");
     insecure.set_tooltip_text(Some(&"Others could read or change what you send to this site.".into()));
     let address_row = panel(None);
     let star = button_with_name("Add Bookmark", Action::ToggleBookmark);
     let star_pill = Pill::around(&star, (4, 4));
-    let parts = [(View::from(&insecure), 0), (View::from(&address), 1), (View::from(&star_pill.view), 0)];
+    let site_button = button_with_name("Site Permissions", Action::ToggleSite);
+    let site_pill = Pill::around(&site_button, (4, 4));
+    let parts = [
+        (View::from(&site_pill.view), 0),
+        (View::from(&insecure), 0),
+        (View::from(&address), 1),
+        (View::from(&star_pill.view), 0),
+    ];
     stack(&address_row, true, none(), 0, &parts);
     let address_pill = Rc::new(Pill {
         is_field: true,
@@ -4383,11 +4442,13 @@ fn build(window: &Window) -> Ui {
     let all_extensions_pill =
         Rc::new(Pill::new(panel(None), View::from(&all_extensions), &[&all_extensions], (GAP / 2, 1), RADIUS));
     rows.push((View::from(&all_extensions_pill.view), 0));
-    let extension_list =
-        panel_create(Some(&mut ExtensionList::new())).expect("CEF could not create the extension list");
+    let extension_list = panel_create(Some(&mut CardList::new(Action::CheckExtensions)))
+        .expect("CEF could not create the extension list");
     extension_list.set_focusable(1);
     stack(&extension_list, false, Insets { top: GAP / 2, bottom: GAP / 2, ..none() }, 0, &rows);
     let extension_card = Card::new(window, &extension_list, true);
+
+    let site = SiteCard::new(window);
 
     let popup_pages = panel(None);
     popup_pages.set_to_fill_layout();
@@ -4396,6 +4457,7 @@ fn build(window: &Window) -> Ui {
 
     let mut pills = vec![
         star_pill.clone(),
+        site_pill.clone(),
         extensions_pill.clone(),
         all_extensions_pill,
         new_tab_pill,
@@ -4422,6 +4484,7 @@ fn build(window: &Window) -> Ui {
         allow_pill,
     ];
     pills.extend(group_editor.pills());
+    pills.extend(site.pills());
     pills.extend(question.pills().into_iter().chain(find.pills()));
     pills.extend(suggestion_rows.iter().map(|row| row.pill.clone()));
     pills.extend(extension_rows.iter().flat_map(|row| [row.pill.clone(), row.pin_pill.clone()]));
@@ -4446,6 +4509,7 @@ fn build(window: &Window) -> Ui {
         (dismiss, paint::CLOSE),
     ];
     glyphs.extend(find.glyphs());
+    glyphs.extend(site.glyphs());
     glyphs.extend(extension_rows.iter().map(|row| (row.pin.clone(), paint::PIN)));
     glyphs.extend(download_rows.iter().map(|row| (row.remove.clone(), paint::CLOSE)));
 
@@ -4487,6 +4551,9 @@ fn build(window: &Window) -> Ui {
         popup_card,
         star,
         star_pill,
+        site_button,
+        site_pill,
+        site,
         settings_pill,
         request_site,
         request_wish,
@@ -4603,11 +4670,13 @@ wrap_panel_delegate! {
 }
 
 wrap_panel_delegate! {
-    struct ExtensionList {}
+    struct CardList {
+        check: Action,
+    }
 
     impl ViewDelegate {
         fn on_blur(&self, _view: Option<&mut View>) {
-            later(Action::CheckExtensions, FOCUS_MS);
+            later(self.check, FOCUS_MS);
         }
     }
 
@@ -4639,6 +4708,10 @@ wrap_button_delegate! {
             }
             if matches!(self.action, Action::OpenExtension(_) | Action::PinExtension(_)) || self.action == in_list {
                 later(Action::CheckExtensions, FOCUS_MS);
+            }
+            let manages = Action::OpenPage(pages::Page::Permissions);
+            if matches!(self.action, Action::ResetPermission(_)) || self.action == manages {
+                later(Action::CheckSite, FOCUS_MS);
             }
         }
     }
@@ -4825,7 +4898,11 @@ wrap_window_delegate! {
             if edits {
                 later(Action::CloseGroupEditor(false), 0);
             }
-            (closes || edits) as _
+            let leaves = escapes && SHELL.with_borrow(|shell| shell.show_site);
+            if leaves {
+                later(Action::ToggleSite, 0);
+            }
+            (closes || edits || leaves) as _
         }
 
         fn can_close(&self, _window: Option<&mut Window>) -> i32 {

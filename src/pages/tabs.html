@@ -40,12 +40,13 @@
   .shown .pill { --fill: color-mix(in srgb, var(--chosen) 40%, transparent); }
   .active .pill { --fill: var(--chosen); }
   .picked .pill { --fill: color-mix(in srgb, var(--chosen) 50%, transparent); border-color: var(--box, var(--accent)); }
-  .main { flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 12px; padding-left: 9px; }
+  /* Never narrower than the icon and its gaps, so that the buttons stay cut off until an opening row has room. */
+  .main { flex: 1; min-width: 37px; height: 100%; display: flex; align-items: center; gap: 12px; padding-left: 9px; }
   .grouped .main { padding-left: 6px; }
   .name { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .faint .name { opacity: .6; }
   .asks .main svg { color: var(--accent); }
-  .small { display: grid; place-items: center; width: 24px; height: 24px; margin-right: 5px; border-radius: 7px; }
+  .small { flex: none; display: grid; place-items: center; width: 24px; height: 24px; margin-right: 5px; border-radius: 7px; }
   .grouped .small { margin-right: 2px; }
   .small:hover { background: color-mix(in srgb, var(--ink) 12%, transparent); }
   body:not(.open) .small { visibility: hidden; }

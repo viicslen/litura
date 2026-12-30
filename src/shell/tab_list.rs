@@ -3,6 +3,7 @@
 //! `pages/tabs.html` draws the rows it gets from here, and sends back what the user does with them.
 
 use super::*;
+use crate::containers::Container;
 
 /// Before a crashed list loads again, so that one that always crashes doesn't keep the processor busy.
 const RELOAD_MS: i64 = 500;
@@ -119,13 +120,14 @@ impl TabList {
             if !listed.contains(&tab.id) {
                 continue;
             }
+            let container = tab.container.and_then(containers::get);
             let glyph = match pages::Page::at(&tab.page.url) {
                 _ if shell.asks(tab) => paint::ASKS,
                 page => page.map_or(paint::PAGE, pages::Page::glyph),
             };
             rows += &format!(
                 "{{kind:'tab',id:{},name:{:?},color:{color:?},glyph:{:?},sound:{:?},muted:{},active:{},shown:{},\
-                 picked:{},faint:{},asks:{},lifted:{}}},",
+                 picked:{},faint:{},asks:{},lifted:{},container:{:?},mark:{:?}}},",
                 tab.id,
                 tab.page.name(),
                 path(glyph),
@@ -137,6 +139,8 @@ impl TabList {
                 tab.page.unloaded || tab.page.waiting,
                 shell.asks(tab),
                 is_lifted(tab.id),
+                container.as_ref().map(|container| container.name.as_str()).unwrap_or_default(),
+                container.as_ref().map(|container| css(container_color(container))).unwrap_or_default(),
             );
         }
 
@@ -224,8 +228,22 @@ pub fn run(browser: &Browser, command: &[String]) {
     }
 }
 
+fn container_color(container: &Container) -> u32 {
+    groups::COLORS[container.color % groups::COLORS.len()].1
+}
+
+/// A menu in the menu with all containers.
+fn container_menu(label: &'static str, own: Option<u32>, action: impl Fn(Option<u32>) -> Action) -> Submenu {
+    let entry = |container: Container| (container.name, action(Some(container.id)));
+    let others = containers::all().into_iter().filter(|container| Some(container.id) != own);
+    let outside = own.map(|_| ("No Container".into(), action(None)));
+    let manage = ("Manage Containers…".into(), Action::OpenPage(pages::Page::Settings));
+    Submenu { label, entries: others.map(entry).chain(outside).chain([manage]).collect() }
+}
+
 pub fn open_menu(shell: &Shell, window: &Window, item: Option<Item>, place: Point) {
     let mut entries: Vec<(&str, Action, bool)> = Vec::new();
+    let mut submenu = None;
     match item {
         Some(Item::Tab(id)) if !shell.selected.is_empty() && shell.is_selected(id) => {
             if !settings::current().group_by_site {
@@ -244,6 +262,10 @@ pub fn open_menu(shell: &Shell, window: &Window, item: Option<Item>, place: Poin
             }
             let can_tile = shell.can_tile() && !shell.shown_ids().contains(&id);
             entries.push(("Tile with Current Tab", Action::TileTab(id), can_tile));
+            if address::is_web(&tab.page.url) {
+                let open = |container| Action::OpenTabIn { id, container };
+                submenu = Some(container_menu("Open in Container", tab.container, open));
+            }
             entries.push(("Close Tab", Action::CloseTab(id), true));
         }
         Some(Item::Group(id)) => {
@@ -263,20 +285,35 @@ pub fn open_menu(shell: &Shell, window: &Window, item: Option<Item>, place: Poin
         _ => {
             entries.push(("New Tab", Action::NewTab, true));
             entries.push(("Reopen Closed Tab", Action::ReopenTab, !shell.closed.is_empty()));
+            let open = |container: Option<u32>| container.map_or(Action::NewTab, Action::NewTabIn);
+            submenu = Some(container_menu("New Tab in Container", None, open));
         }
     }
-    let Some(mut menu) = menu(&entries) else { return };
+    let Some(mut menu) = menu(&entries, submenu) else { return };
     update(|shell| shell.tab_menu_open = true);
     window.show_menu(Some(&mut menu), Some(&place), MenuAnchorPosition::TOPLEFT);
 }
 
-/// Each entry has a label, what it does, and whether it's enabled.
-pub fn menu(entries: &[(&str, Action, bool)]) -> Option<MenuModel> {
-    let actions = entries.iter().map(|(_, action, _)| *action).collect();
+pub struct Submenu {
+    label: &'static str,
+    entries: Vec<(String, Action)>,
+}
+
+/// Each entry has a label, what it does, and whether it's enabled. The submenu goes above the last one.
+pub fn menu(entries: &[(&str, Action, bool)], submenu: Option<Submenu>) -> Option<MenuModel> {
+    let more = submenu.iter().flat_map(|submenu| &submenu.entries).map(|(_, action)| *action);
+    let actions: Vec<Action> = entries.iter().map(|(_, action, _)| *action).chain(more).collect();
+    let (first_more, own_id) = (FIRST_ENTRY + entries.len() as i32, FIRST_ENTRY + actions.len() as i32);
     let menu = menu_model_create(Some(&mut ListMenu::new(actions)))?;
     for ((label, _, enabled), id) in entries.iter().zip(FIRST_ENTRY..) {
         menu.add_item(id, Some(&(*label).into()));
         menu.set_enabled(id, *enabled as _);
+    }
+    if let Some(Submenu { label, entries: more }) = submenu {
+        let inner = menu.insert_sub_menu_at(entries.len() - 1, own_id, Some(&label.into()))?;
+        for ((label, _), id) in more.iter().zip(first_more..) {
+            inner.add_item(id, Some(&label.as_str().into()));
+        }
     }
     Some(menu)
 }

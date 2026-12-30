@@ -4,6 +4,7 @@
 
 use crate::{
     address,
+    containers::Container,
     history::Visit,
     paint::{self, Glyph},
     shell,
@@ -112,6 +113,11 @@ impl Page {
     }
 }
 
+/// Whether the address is for one of these pages, even if the user left out the slash at its end.
+pub fn has_scheme(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(SCHEME))
+}
+
 /// Other pages, reachable from the settings and from each other.
 pub const LINKS: [(&str, &str, &str); 7] = [
     ("Extensions", "Add, remove or turn off extensions.", "litura://extensions/"),
@@ -149,6 +155,14 @@ pub enum Command {
         option: usize,
     },
     OpenLink(usize),
+    AddContainer(String),
+    RenameContainer(u32, String),
+    ColorContainer(u32, usize),
+    /// Deletes what the container stored, and maybe itself.
+    DeleteContainer {
+        id: u32,
+        keeps_container: bool,
+    },
     /// To save passwords of this site.
     OfferAgain(String),
     RemoveApp(u32),
@@ -183,8 +197,17 @@ fn command(page: Page, text: &str) -> Option<Command> {
     if !matches!(page, Page::Settings | Page::History) && name != "open" {
         return Some(Command::Ask(page, name.into(), parts.map(address::percent_decode).collect()));
     }
+    if page == Page::Settings && name == "add-container" {
+        return Some(Command::AddContainer(address::percent_decode(parts.next()?)));
+    }
+    if page == Page::Settings && name == "rename-container" {
+        return Some(Command::RenameContainer(parts.next()?.parse().ok()?, address::percent_decode(parts.next()?)));
+    }
     let mut number = || parts.next()?.parse::<u32>().ok();
     match name {
+        "color-container" => Some(Command::ColorContainer(number()?, number()? as usize)),
+        "clear-container" => Some(Command::DeleteContainer { id: number()?, keeps_container: true }),
+        "delete-container" => Some(Command::DeleteContainer { id: number()?, keeps_container: false }),
         "choose" => Some(Command::Choose { row: number()? as usize, option: number()? as usize }),
         "open" => Some(Command::OpenLink(number()? as usize)),
         "remove" => Some(Command::RemoveApp(number()?)),
@@ -232,7 +255,12 @@ pub fn history_script(typed: &str, visits: &[Visit], icons: &BTreeMap<String, Ve
 }
 
 /// JavaScript that brings the page up to date.
-pub fn settings_script<A>(rows: &[Row<A>], apps: &[ListedApp]) -> String {
+pub fn settings_script<A>(
+    rows: &[Row<A>],
+    apps: &[ListedApp],
+    containers: &[Container],
+    colors: &[(&str, u32)],
+) -> String {
     // Rust's debug format writes strings and lists the way JavaScript reads them.
     let rows = rows.iter().map(|Row { section, name, note, options }| {
         let labels: Vec<&str> = options.iter().map(|option| option.0).collect();
@@ -244,8 +272,13 @@ pub fn settings_script<A>(rows: &[Row<A>], apps: &[ListedApp]) -> String {
         let icon = icon.as_deref().map(base64).unwrap_or_default();
         format!("[{id},{name:?},{url:?},{icon:?}],")
     });
+    let count = colors.len();
+    let containers =
+        containers.iter().map(|Container { id, name, color }| format!("[{id},{name:?},{}],", color % count));
+    let colors = colors.iter().map(|(name, color)| format!("[{name:?},'#{:06x}'],", color & 0xFF_FFFF));
     let [rows, links, apps] = [rows.collect::<String>(), links.collect(), apps.collect()];
-    format!("window.show?.([{rows}],[{links}],[{apps}])")
+    let [containers, colors] = [containers.collect::<String>(), colors.collect()];
+    format!("window.show?.([{rows}],[{links}],[{apps}],[{containers}],[{colors}])")
 }
 
 /// Every process has to know the scheme.
@@ -331,6 +364,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn typed_addresses_of_our_pages_are_known() {
+        assert!(has_scheme("litura://history") && has_scheme("Litura://History/"));
+        assert!(!has_scheme("https://a.example/?litura://history") && !has_scheme("litura:history"));
+    }
+
+    #[test]
     fn reads_only_complete_commands() {
         for (path, expected) in [
             ("choose/2/1", Some(Command::Choose { row: 2, option: 1 })),
@@ -345,8 +384,19 @@ mod tests {
             ("move/17/-1", None),
             ("remove/-1", None),
             ("remove/x", None),
+            ("add-container/Work", None),
         ] {
             assert_eq!(command(Page::History, path), expected, "{path}");
+        }
+        for (path, expected) in [
+            ("add-container/a%2Fb%20%26", Some(Command::AddContainer("a/b &".into()))),
+            ("rename-container/3/%C3%A9", Some(Command::RenameContainer(3, "é".into()))),
+            ("clear-container/3", Some(Command::DeleteContainer { id: 3, keeps_container: true })),
+            ("delete-container/3", Some(Command::DeleteContainer { id: 3, keeps_container: false })),
+            ("delete-container/", None),
+            ("rename-container/..%2F/x", None),
+        ] {
+            assert_eq!(command(Page::Settings, path), expected, "{path}");
         }
         assert_eq!(command(Page::Downloads, "folder/7"), Some(Command::OpenDownload { id: 7, in_folder: true }));
         assert_eq!(command(Page::Downloads, "file/..%2Fa"), None);

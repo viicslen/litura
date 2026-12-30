@@ -66,6 +66,14 @@ After raising the `cef` version or changing the packaged libraries or Chromium s
 
 The work is done when your final reply gives the times before and after, or says why the change adds no work to these paths.
 
+## Containers
+
+A tab in a container has another profile of Chromium than the rest of the browser, see `src/containers.rs`.
+
+- What belongs to a page, such as permissions or cookies, comes from `browser.host().request_context()`, never from the global context.
+- Ids that Chromium counts within a profile, such as those of downloads, are only unique together with the container.
+- `src/internal.rs` and our own pages only reach the main profile, so a feature that uses them needs an answer for tabs in containers.
+
 ## Our own pages
 
 The user wants their own interface for every major page of Chromium. They live in `src/pages/`, under `litura://` addresses, and `src/pages.rs` explains how they talk to the shell.

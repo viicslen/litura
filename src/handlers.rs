@@ -1,7 +1,7 @@
 //! What CEF tells us about pages, forwarded to the shell.
 
 use crate::{
-    address,
+    address, containers,
     downloads::PageDownloads,
     icon, internal,
     menu::PageMenu,
@@ -16,19 +16,24 @@ use cef::*;
 use std::cell::{Cell, RefCell};
 
 thread_local! {
-    /// All open pages by their id, and whether each is one of our tabs' kind.
-    static OPEN_BROWSERS: RefCell<Vec<(i32, bool)>> = const { RefCell::new(Vec::new()) };
+    /// All open pages by their id.
+    static OPEN_BROWSERS: RefCell<Vec<(i32, Kind)>> = const { RefCell::new(Vec::new()) };
     /// Whether the popup being created asked for its own window. CEF creates it right after `on_before_popup`.
     static POPUP_WINDOW: Cell<bool> = const { Cell::new(false) };
 }
 
-pub fn create_view(url: &str, style: RuntimeStyle) -> Option<BrowserView> {
+/// Nothing if the container isn't open yet, see `containers::open`.
+pub fn create_view(url: &str, style: RuntimeStyle, container: Option<u32>) -> Option<BrowserView> {
+    let mut context = match container {
+        Some(id) => Some(containers::context(id)?),
+        None => None,
+    };
     browser_view_create(
         Some(&mut PageClient::new()),
         Some(&CefString::from(url)),
         Some(&BrowserSettings::default()),
         None,
-        None,
+        context.as_mut(),
         Some(&mut PageViewDelegate::new(style)),
     )
 }
@@ -40,10 +45,10 @@ pub fn apply_appearance() {
         Appearance::Light => ColorVariant::LIGHT,
         Appearance::Dark => ColorVariant::DARK,
     };
-    if let Some(context) = request_context_get_global_context()
-        && context.chrome_color_scheme_mode() != variant
-    {
-        context.set_chrome_color_scheme(variant, 0);
+    for context in request_context_get_global_context().into_iter().chain(containers::open_contexts()) {
+        if context.chrome_color_scheme_mode() != variant {
+            context.set_chrome_color_scheme(variant, 0);
+        }
     }
 }
 
@@ -72,7 +77,7 @@ wrap_browser_view_delegate! {
     impl BrowserViewDelegate {
         fn on_popup_browser_view_created(
             &self,
-            _browser_view: Option<&mut BrowserView>,
+            browser_view: Option<&mut BrowserView>,
             popup: Option<&mut BrowserView>,
             is_devtools: i32,
         ) -> i32 {
@@ -82,7 +87,8 @@ wrap_browser_view_delegate! {
                 return 1;
             }
             // Adopting the view, instead of opening its URL again, keeps window.opener working.
-            shell::add_tab(popup.clone(), String::new(), true);
+            let container = browser_view.and_then(|opener| containers::of(&opener.browser()?));
+            shell::add_tab(popup.clone(), String::new(), container, true);
             1
         }
 
@@ -215,8 +221,12 @@ wrap_client! {
     }
 }
 
+/// Whether a page is one of our tabs' kind, and its container.
+type Kind = (bool, Option<u32>);
+
 pub fn browser_opened(browser: &Browser) {
-    OPEN_BROWSERS.with_borrow_mut(|open| open.push((browser.identifier(), !is_chrome(browser))));
+    let kind = (!is_chrome(browser), containers::of(browser));
+    OPEN_BROWSERS.with_borrow_mut(|open| open.push((browser.identifier(), kind)));
 }
 
 pub fn browser_closed(browser: &Browser) {
@@ -229,11 +239,16 @@ pub fn browser_closed(browser: &Browser) {
     }
 }
 
-/// How many pages of our tabs' kind opened before this one, if it's one itself.
-pub fn older_pages(browser: &Browser) -> Option<usize> {
+/// How many pages of our tabs' kind opened before this one and after it, if it's one itself. Extensions only see those
+/// in the same container.
+pub fn pages_around(browser: &Browser) -> Option<(usize, usize)> {
     let id = browser.identifier();
     OPEN_BROWSERS.with_borrow(|open| {
-        open.contains(&(id, true)).then(|| open.iter().filter(|(other, ours)| *ours && *other < id).count())
+        let (_, own) = open.iter().find(|(other, (ours, _))| *other == id && *ours)?;
+        let count = |is_counted: fn(&i32, &i32) -> bool| {
+            open.iter().filter(|(other, kind)| kind == own && is_counted(other, &id)).count()
+        };
+        Some((count(i32::lt), count(i32::gt)))
     })
 }
 
@@ -544,13 +559,15 @@ wrap_request_handler! {
 
         fn on_open_urlfrom_tab(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             target_url: Option<&CefString>,
             target_disposition: WindowOpenDisposition,
             _user_gesture: i32,
         ) -> i32 {
-            shell::open_tab(&text(target_url), target_disposition != WindowOpenDisposition::NEW_BACKGROUND_TAB);
+            let container = browser.and_then(|browser| containers::of(browser));
+            let foreground = target_disposition != WindowOpenDisposition::NEW_BACKGROUND_TAB;
+            shell::open_tab(&text(target_url), container, foreground);
             1
         }
 

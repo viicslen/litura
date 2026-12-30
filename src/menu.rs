@@ -1,6 +1,6 @@
 //! The menu of a right click on a page.
 
-use crate::{address, downloads, pages, settings, shell};
+use crate::{address, containers, downloads, pages, settings, shell};
 use cef::{sys::cef_menu_id_t::*, *};
 
 const OPEN_LINK: i32 = MENU_ID_USER_FIRST as i32;
@@ -132,16 +132,17 @@ wrap_context_menu_handler! {
         ) -> i32 {
             let (Some(browser), Some(params)) = (browser, params) else { return 0 };
             let (link, media) = (text(params.link_url()), text(params.source_url()));
+            let container = containers::of(browser);
             match command_id {
-                OPEN_LINK => shell::open_tab(&link, false),
-                TILE_LINK => shell::open_tile(&link),
+                OPEN_LINK => shell::open_tab(&link, container, false),
+                TILE_LINK => shell::open_tile(&link, container),
                 COPY_LINK => shell::copy(&text(params.unfiltered_link_url())),
                 SAVE_LINK => downloads::save_as(browser, &link),
-                OPEN_MEDIA => shell::open_tab(&media, false),
+                OPEN_MEDIA => shell::open_tab(&media, container, false),
                 SAVE_MEDIA => downloads::save_as(browser, &media),
                 COPY_MEDIA => shell::copy(&media),
-                SEARCH => shell::open_tab(&address::search_url(text(params.selection_text()).trim()), true),
-                SOURCE => shell::open_tab(&format!("view-source:{}", text(params.page_url())), true),
+                SEARCH => shell::open_tab(&address::search_url(text(params.selection_text()).trim()), container, true),
+                SOURCE => shell::open_tab(&format!("view-source:{}", text(params.page_url())), container, true),
                 INSPECT => shell::inspect(browser, Some(Point { x: params.xcoord(), y: params.ycoord() })),
                 _ => return 0,
             }

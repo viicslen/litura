@@ -15,8 +15,8 @@ struct Row {
 
 #[derive(Clone)]
 pub struct SiteCard {
-    /// The address that the card is about. The tab may have moved on.
-    url: Rc<RefCell<String>>,
+    /// The page and address that the card is about. The tab may have moved on.
+    site: Rc<RefCell<(Option<Browser>, String)>>,
     title: LabelButton,
     /// One for each of `PERMISSIONS`. Those that follow the default are hidden.
     rows: Vec<Row>,
@@ -62,7 +62,7 @@ impl SiteCard {
         parts.extend([(View::from(&empty), 0), (View::from(&manage_pill.view), 0)]);
         stack(&list, false, Insets { top: GAP / 2, bottom: GAP / 2, ..Default::default() }, 0, &parts);
         let card = Card::new(window, &list, true);
-        Self { url: Rc::default(), title, rows, empty, manage, manage_pill, list, card }
+        Self { site: Rc::default(), title, rows, empty, manage, manage_pill, list, card }
     }
 
     pub fn pills(&self) -> Vec<Rc<Pill>> {
@@ -78,9 +78,10 @@ impl SiteCard {
         let Some(url) = shell.site_url().filter(|_| shell.show_site) else { return };
         self.card.view.set_background_color(0);
         clear_backgrounds(&self.card.view);
-        self.url.replace(url.into());
+        let browser = shell.active_tab().and_then(|tab| tab.page.view.browser());
         set_label(&self.title, &questions::site(url));
-        let allowed = permissions::of_site(url);
+        let allowed = permissions::of_site(browser.as_ref(), url);
+        self.site.replace((browser, url.into()));
         for (row, allowed) in self.rows.iter().zip(allowed) {
             row.view.set_visible(allowed.is_some() as _);
             set_label(&row.status, if allowed == Some(true) { "Allowed" } else { "Blocked" });
@@ -125,7 +126,9 @@ pub fn check() {
 
 pub fn reset(index: usize) {
     let Some((_, ui)) = snapshot() else { return };
-    permissions::reset(&ui.site.url.borrow(), index);
+    if let (Some(browser), url) = &*ui.site.site.borrow() {
+        permissions::reset(browser, url, index);
+    }
     render();
     focus();
 }

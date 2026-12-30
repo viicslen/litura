@@ -39,6 +39,7 @@ Pages from your history come first, then searches from Google, DuckDuckGo, Brave
 - **Extensions.** Chrome extensions run, including ad blockers such as uBlock Origin Lite. The puzzle button in the top bar opens their popups. You can pin the ones you use most beside it and drag them into order. A pin shows the extension's badge, such as a count.
 - **Bookmarks.** The star saves a page, and suggestions show it first. You can import bookmarks from another browser.
 - **Passwords.** Litura offers to save them after you sign in, and fills one in when you pick the account.
+- **Containers.** Sign in to the same site with several accounts, each in its own tab. You name and color containers in the settings, then right-click a tab or the empty space below the tabs to open one. Each has its own sign-ins, history and site data. Links and popups stay in the container of their tab, and a colored line marks its tabs.
 - **Private windows.** Litura forgets what you do in one. The data stays in memory until you close it, and only downloaded files remain.
 - **Tabs that come back.** Litura opens with the tabs you had, and loads each one when you select it. Drag tabs to sort them, and mute the ones that play sound.
 - **Right-click menus.** Right-click a tab, a group, several selected tabs or the empty space below them for everything you can do there. A middle click closes a tab.
@@ -184,6 +185,7 @@ To open a page at the start, add its address: `target/release/litura https://exa
 - **Badges aren't live.** A pinned extension's badge updates when a page loads, when you switch tabs and when a popup closes.
 - **Saved passwords can show up on related sites.** Chromium also suggests them on other subdomains of the same site. Nothing is filled in until you pick it.
 - **Litura doesn't offer to save passwords** in frames, or on sites without HTTPS.
+- **Containers share less than tabs do.** Address suggestions and Litura's pages for history, passwords, permissions and downloads leave them out, and Litura doesn't offer to save passwords there. They get your extensions the first time you use them after a start, but extensions keep separate settings in each.
 - **Websites can't get your location**, because Chromium needs a Google key to find it.
 
 ## How it's built
@@ -197,6 +199,7 @@ The interface is made of CEF's native views, except for the tab list. That one i
 | [`src/pages.rs`](src/pages.rs), [`src/pages/`](src/pages) | The browser's own pages |
 | [`src/internal.rs`](src/internal.rs) | Asks Chromium for what only it knows |
 | [`src/settings.rs`](src/settings.rs) | Every setting and its default |
+| [`src/containers.rs`](src/containers.rs) | Containers and their profiles |
 | [`src/unloading.rs`](src/unloading.rs) | Frees the memory of idle pages |
 | [`src/questions.rs`](src/questions.rs) | Messages of websites, sign-ins and certificate warnings |
 | [`src/extensions.rs`](src/extensions.rs) | The popups of extensions |

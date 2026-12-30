@@ -159,6 +159,12 @@ Every Monday, a [GitHub workflow](.github/workflows/update.yml) does the same an
 
 The workflow needs one setting of the repository: under **Settings > Actions > General**, turn on **Allow GitHub Actions to create and approve pull requests**. The run fails, and GitHub notifies you, when a newer official engine is ready but the one from Devolutions isn't.
 
+## Releases
+
+Every push to `main` and every pull request you open builds the package and runs Clippy and the tests. When they pass on `main`, [release-please](https://github.com/googleapis/release-please) keeps a pull request open with the next version and its changelog. Merge it to publish the release.
+
+The version comes from the commit messages: `feat:` raises 0.1.0 to 0.2.0, and `fix:` or `perf:` to 0.1.1. To stay on a release, add its tag to the address of the flake, such as `github:viicslen/litura/v0.1.0`.
+
 ## Build and run
 
 You need [Nix](https://nixos.org/download/) with flakes enabled. The dev shell brings everything else, including the engine.

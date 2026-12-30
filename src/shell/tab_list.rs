@@ -265,14 +265,20 @@ pub fn open_menu(shell: &Shell, window: &Window, item: Option<Item>, place: Poin
             entries.push(("Reopen Closed Tab", Action::ReopenTab, !shell.closed.is_empty()));
         }
     }
+    let Some(mut menu) = menu(&entries) else { return };
+    update(|shell| shell.tab_menu_open = true);
+    window.show_menu(Some(&mut menu), Some(&place), MenuAnchorPosition::TOPLEFT);
+}
+
+/// Each entry has a label, what it does, and whether it's enabled.
+pub fn menu(entries: &[(&str, Action, bool)]) -> Option<MenuModel> {
     let actions = entries.iter().map(|(_, action, _)| *action).collect();
-    let Some(mut menu) = menu_model_create(Some(&mut ListMenu::new(actions))) else { return };
+    let menu = menu_model_create(Some(&mut ListMenu::new(actions)))?;
     for ((label, _, enabled), id) in entries.iter().zip(FIRST_ENTRY..) {
         menu.add_item(id, Some(&(*label).into()));
         menu.set_enabled(id, *enabled as _);
     }
-    update(|shell| shell.tab_menu_open = true);
-    window.show_menu(Some(&mut menu), Some(&place), MenuAnchorPosition::TOPLEFT);
+    Some(menu)
 }
 
 wrap_menu_model_delegate! {

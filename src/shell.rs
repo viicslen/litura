@@ -63,6 +63,8 @@ const DEFAULT_WIDTHS: [i32; 2] = [260, 420];
 const MIN_WIDTHS: [i32; 2] = [160, 280];
 const MIN_PAGE_WIDTH: i32 = 300;
 const BUTTON_SIZE: i32 = 36;
+/// Of the buttons above an app.
+const SMALL_BUTTON_SIZE: i32 = 28;
 const ROW_HEIGHT: i32 = BUTTON_SIZE + 4;
 const ICON_SIZE: i32 = 16;
 const GAP: i32 = 6;
@@ -193,7 +195,9 @@ enum Action {
     ToggleApp(u32),
     AddApp,
     ReloadApp,
+    OpenAppMenu,
     OpenAppInTab,
+    CloseApp,
     RemoveOpenApp,
     RemoveApp(u32),
     MoveApp {
@@ -780,6 +784,7 @@ struct Ui {
     panel_shape: Rc<Shape>,
     panel_overlay: OverlayController,
     pin_panel: LabelButton,
+    app_menu: LabelButton,
     pin_panel_pill: Rc<Pill>,
     panel_title: LabelButton,
     panel_pages: Panel,
@@ -1010,9 +1015,9 @@ impl Shell {
         settings::current().hide_rail && !self.rail_hidden && !self.bare
     }
 
-    /// The space on the right that the app panel leaves free. A rail that hides by itself floats over the panel.
+    /// The space on the right that the app panel leaves free. It moves aside for a rail that hides by itself.
     fn rail_space(&self) -> i32 {
-        if settings::current().hide_rail { GAP } else { BAR_WIDTH }
+        if settings::current().hide_rail { between(GAP, BAR_WIDTH, self.rail_slide.value) } else { BAR_WIDTH }
     }
 
     fn hides_bar(&self) -> bool {
@@ -1181,7 +1186,7 @@ impl Shell {
             Side::Panel if self.pinned.tabs => self.widths[Side::Tabs as usize] - BAR_WIDTH,
             _ => 0,
         };
-        (window - BAR_WIDTH - self.rail_space() - MIN_PAGE_WIDTH - beside).max(MIN_WIDTHS[side as usize])
+        (window - 2 * BAR_WIDTH - MIN_PAGE_WIDTH - beside).max(MIN_WIDTHS[side as usize])
     }
 
     /// The widths that fit. The chosen ones come back once the window is large enough again.
@@ -2225,6 +2230,15 @@ fn add_app() {
     add_app_button(App { url: page.url.clone(), name: page.name().into() });
     SHELL.with_borrow(Shell::save_apps);
     render();
+}
+
+fn open_app_menu() {
+    let Some((_, ui)) = snapshot() else { return };
+    let entries = [("Open in New Tab", Action::OpenAppInTab, true), ("Remove App", Action::RemoveOpenApp, true)];
+    let Some(mut menu) = tab_list::menu(&entries) else { return };
+    let button = ui.app_menu.bounds_in_screen();
+    let below = Point { x: button.x + button.width, y: button.y + button.height };
+    ui.window.show_menu(Some(&mut menu), Some(&below), MenuAnchorPosition::TOPRIGHT);
 }
 
 fn remove_app(id: u32) {
@@ -3305,7 +3319,13 @@ fn run(action: Action) {
         Action::ToggleApp(id) => toggle_app(id),
         Action::AddApp => add_app(),
         Action::ReloadApp => page(true).iter().for_each(Page::reload),
+        Action::OpenAppMenu => open_app_menu(),
         Action::OpenAppInTab => page(true).iter().for_each(|page| open_tab(&page.url, true)),
+        Action::CloseApp => {
+            if let Some(id) = SHELL.with_borrow(|shell| shell.open_app) {
+                toggle_app(id);
+            }
+        }
         Action::RemoveOpenApp => {
             if let Some(id) = SHELL.with_borrow(|shell| shell.open_app) {
                 remove_app(id);
@@ -3679,6 +3699,10 @@ fn render() {
         root.set_background_color(0);
         clear_backgrounds(root);
     }
+    if shell.pinned.panel {
+        // It covers some of the page while it moves aside for the rail.
+        ui.panel.set_background_color(theme.frame);
+    }
     for button in [&ui.tabs_edge.0, &ui.beside_tabs.0, &ui.bar_edge.0, &ui.rail_edge.0] {
         button.set_background_color(0);
     }
@@ -3813,11 +3837,13 @@ fn render() {
     shell.apps.iter().filter(closed_app).filter_map(|app| app.page.as_ref()).for_each(|page| hide_app(&ui, page));
     for app in &shell.apps {
         let shown = shell.shown_app == Some(app.id);
-        app.button.set_image(ButtonState::NORMAL, app.icon.as_ref().map(|icon| icon.image.clone()).as_mut());
+        let mut icon = app.icon.as_ref().map(|icon| icon.image.clone());
+        app.button.set_image(ButtonState::NORMAL, icon.as_mut());
         let initial = || app.app.name.chars().next().map(|first| first.to_uppercase().to_string());
         set_label(&app.button, &app.icon.is_none().then(initial).flatten().unwrap_or_default());
         app.pill.choose(shell.dragged_item() == Some(Item::App(app.id)) || shell.open_app == Some(app.id));
         if shown {
+            ui.panel_title.set_image(ButtonState::NORMAL, icon.as_mut());
             set_label(&ui.panel_title, &app.app.name);
         }
         if let Some(page) = app.page.as_ref().filter(|_| shown && shell.panel_visible()) {
@@ -4051,7 +4077,8 @@ fn place(shell: &Shell, ui: &Ui) {
     ui.bar_card.place(theme, if shell.prompt.is_some() { prompt } else { bar }, shell.bar_open);
 
     ui.page_corners.place(&ui.main, &window, shell.has_sheet(), window.width);
-    tiles::place(shell, ui, theme, &window);
+    let uncovered = if shell.panel_visible() && !shell.bare { x } else { window.width };
+    tiles::place(shell, ui, theme, &window, uncovered);
     ui.panel_corners.place(&ui.panel_frame, &window, shell.panel_visible() && !shell.bare, rail);
 
     let rail_floats = settings::current().hide_rail;
@@ -4380,25 +4407,24 @@ fn build(window: &Window) -> Ui {
     panel_title.set_horizontal_alignment(HorizontalAlignment::LEFT);
     panel_title.set_focusable(0);
     let reload_app = button_with_name("Reload App", Action::ReloadApp);
-    let open_in_tab = button_with_name("Open in New Tab", Action::OpenAppInTab);
     let pin_panel = button_with_name("Pin Panel", Action::PinPanel);
-    let remove_app = button("Remove", "Remove App", Action::RemoveOpenApp);
-    let [reload_app_pill, open_in_tab_pill, pin_panel_pill, remove_app_pill] =
-        [&reload_app, &open_in_tab, &pin_panel, &remove_app].map(|button| Pill::around(button, (0, 0)));
+    let app_menu = button_with_name("More Actions", Action::OpenAppMenu);
+    let close_app = button_with_name("Close App", Action::CloseApp);
+    let small_pill = |button: &LabelButton| {
+        button.set_minimum_size(Some(&Size { width: SMALL_BUTTON_SIZE, height: BUTTON_SIZE }));
+        Pill::around(button, (0, (BUTTON_SIZE - SMALL_BUTTON_SIZE) / 2))
+    };
+    let pin_panel_pill = small_pill(&pin_panel);
+    let app_pills = [&reload_app, &app_menu, &close_app].map(small_pill);
+    for (index, pill) in app_pills.iter().enumerate() {
+        pill.joined.set((index > 0, index + 1 < app_pills.len()));
+    }
+    let app_buttons = panel(None);
+    stack(&app_buttons, true, none(), JOINED_GAP, &app_pills.each_ref().map(|pill| (View::from(&pill.view), 0)));
+    let [reload_app_pill, app_menu_pill, close_app_pill] = app_pills;
     let panel_header = panel(None);
-    stack(
-        &panel_header,
-        true,
-        Insets { left: 0, right: 0, ..even },
-        GAP,
-        &[
-            (View::from(&panel_title), 1),
-            (View::from(&reload_app_pill.view), 0),
-            (View::from(&open_in_tab_pill.view), 0),
-            (View::from(&pin_panel_pill.view), 0),
-            (View::from(&remove_app_pill.view), 0),
-        ],
-    );
+    let parts = [(View::from(&pin_panel_pill.view), 0), (View::from(&panel_title), 1), (View::from(&app_buttons), 0)];
+    stack(&panel_header, true, Insets { left: 0, right: 0, ..even }, GAP, &parts);
     let panel_pages = panel(None);
     panel_pages.set_to_fill_layout();
     let panel_frame = framed(&panel_pages);
@@ -4601,8 +4627,8 @@ fn build(window: &Window) -> Ui {
         reload_pill,
         address_pill.clone(),
         reload_app_pill,
-        open_in_tab_pill,
-        remove_app_pill,
+        app_menu_pill,
+        close_app_pill,
         add_app_pill,
         pin_tabs_pill.clone(),
         tab_menu_pill.clone(),
@@ -4631,7 +4657,8 @@ fn build(window: &Window) -> Ui {
         (forward.clone(), paint::FORWARD),
         (reload, paint::RELOAD),
         (reload_app, paint::RELOAD),
-        (open_in_tab, paint::OPEN),
+        (app_menu.clone(), paint::MORE),
+        (close_app, paint::CLOSE),
         (add_app.clone(), paint::PLUS),
         (pin_tabs.clone(), paint::PIN),
         (tab_menu.clone(), paint::MORE),
@@ -4697,6 +4724,7 @@ fn build(window: &Window) -> Ui {
         pin_tabs,
         pin_tabs_pill,
         pin_panel,
+        app_menu,
         pin_panel_pill,
         new_tab,
         tab_list,

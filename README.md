@@ -185,7 +185,7 @@ To open a page at the start, add its address: `target/release/litura https://exa
 - **Badges aren't live.** A pinned extension's badge updates when a page loads, when you switch tabs and when a popup closes.
 - **Saved passwords can show up on related sites.** Chromium also suggests them on other subdomains of the same site. Nothing is filled in until you pick it.
 - **Litura doesn't offer to save passwords** in frames, or on sites without HTTPS.
-- **Containers share less than tabs do.** Address suggestions and Litura's pages for history, passwords, permissions and downloads leave them out, and Litura doesn't offer to save passwords there. They get your extensions the first time you use them after a start, but extensions keep separate settings in each.
+- **Containers share less than tabs do.** Address suggestions and Litura's pages for history, passwords, permissions and downloads leave them out, and Litura doesn't offer to save passwords there. They get your extensions, with their settings and sign-ins, the first time you use them after a start. What an extension stores in a container is replaced at the next start, and the few that keep something in `localStorage` start without it.
 - **Websites can't get your location**, because Chromium needs a Google key to find it.
 
 ## How it's built

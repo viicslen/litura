@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.0](https://github.com/viicslen/litura/compare/v0.2.0...v0.3.0) (2026-12-30)
+
+
+### Features
+
+* give tabs containers with sign-ins of their own ([69f9b57](https://github.com/viicslen/litura/commit/69f9b572bd361d806ff51c0a2e7d135e1c0d7c8a))
+* give tabs containers with sign-ins of their own ([#24](https://github.com/viicslen/litura/issues/24)) ([75fce36](https://github.com/viicslen/litura/commit/75fce365567a7c8f6f03785e9e162f77df036ae9))
+
+
+### Bug Fixes
+
+* keep track of downloads when their container gets deleted ([df3ec59](https://github.com/viicslen/litura/commit/df3ec594fe821543f661abfd645ffe3a2cc9aa0e))
+* let containers be renamed ([ef56426](https://github.com/viicslen/litura/commit/ef56426f02627a0c23a6700aaebc4a1f1c26c812))
+
 ## [0.2.0](https://github.com/viicslen/litura/compare/v0.1.1...v0.2.0) (2026-12-30)
 
 

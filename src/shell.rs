@@ -1308,7 +1308,7 @@ impl Page {
         self.view.browser()?.host()
     }
 
-    /// Nothing while the page hasn't loaded, or if it comes from this computer without encryption.
+    /// Nothing until an encrypted page has loaded, or if the page comes from this computer without encryption.
     fn is_secure(&self) -> Option<bool> {
         const CERTIFICATE_ERRORS: u32 = 0xFF00_FFFF;
         if questions::is_unencrypted(&self.url) {

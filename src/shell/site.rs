@@ -15,6 +15,8 @@ struct Row {
 
 #[derive(Clone)]
 pub struct SiteCard {
+    /// The address that the card is about. The tab may have moved on.
+    url: Rc<RefCell<String>>,
     title: LabelButton,
     /// One for each of `PERMISSIONS`. Those that follow the default are hidden.
     rows: Vec<Row>,
@@ -60,7 +62,7 @@ impl SiteCard {
         parts.extend([(View::from(&empty), 0), (View::from(&manage_pill.view), 0)]);
         stack(&list, false, Insets { top: GAP / 2, bottom: GAP / 2, ..Default::default() }, 0, &parts);
         let card = Card::new(window, &list, true);
-        Self { title, rows, empty, manage, manage_pill, list, card }
+        Self { url: Rc::default(), title, rows, empty, manage, manage_pill, list, card }
     }
 
     pub fn pills(&self) -> Vec<Rc<Pill>> {
@@ -76,6 +78,7 @@ impl SiteCard {
         let Some(url) = shell.site_url().filter(|_| shell.show_site) else { return };
         self.card.view.set_background_color(0);
         clear_backgrounds(&self.card.view);
+        self.url.replace(url.into());
         set_label(&self.title, &questions::site(url));
         let allowed = permissions::of_site(url);
         for (row, allowed) in self.rows.iter().zip(allowed) {
@@ -121,10 +124,8 @@ pub fn check() {
 }
 
 pub fn reset(index: usize) {
-    let url = SHELL.with_borrow(|shell| shell.site_url().map(String::from));
-    if let Some(url) = url {
-        permissions::reset(&url, index);
-        render();
-        focus();
-    }
+    let Some((_, ui)) = snapshot() else { return };
+    permissions::reset(&ui.site.url.borrow(), index);
+    render();
+    focus();
 }

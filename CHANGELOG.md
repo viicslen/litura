@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.1](https://github.com/viicslen/litura/compare/v0.1.0...v0.1.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* keep hidden web apps from catching clicks ([6ec5a17](https://github.com/viicslen/litura/commit/6ec5a176a9b1b83741e2e912e4367b100bcf8ab4))
+* keep hidden web apps from catching clicks ([#20](https://github.com/viicslen/litura/issues/20)) ([86da25d](https://github.com/viicslen/litura/commit/86da25df036156856edb74b6b6e14cbcd50f992e))
+
 ## 0.1.0 (2026-12-30)
 
 

@@ -1010,9 +1010,9 @@ impl Shell {
         settings::current().hide_rail && !self.rail_hidden && !self.bare
     }
 
-    /// The space on the right that the app panel leaves free. A rail that hides by itself floats over the panel.
+    /// The space on the right that the app panel leaves free. It moves aside for a rail that hides by itself.
     fn rail_space(&self) -> i32 {
-        if settings::current().hide_rail { GAP } else { BAR_WIDTH }
+        if settings::current().hide_rail { between(GAP, BAR_WIDTH, self.rail_slide.value) } else { BAR_WIDTH }
     }
 
     fn hides_bar(&self) -> bool {
@@ -1181,7 +1181,7 @@ impl Shell {
             Side::Panel if self.pinned.tabs => self.widths[Side::Tabs as usize] - BAR_WIDTH,
             _ => 0,
         };
-        (window - BAR_WIDTH - self.rail_space() - MIN_PAGE_WIDTH - beside).max(MIN_WIDTHS[side as usize])
+        (window - 2 * BAR_WIDTH - MIN_PAGE_WIDTH - beside).max(MIN_WIDTHS[side as usize])
     }
 
     /// The widths that fit. The chosen ones come back once the window is large enough again.
@@ -3679,6 +3679,10 @@ fn render() {
         root.set_background_color(0);
         clear_backgrounds(root);
     }
+    if shell.pinned.panel {
+        // It covers some of the page while it moves aside for the rail.
+        ui.panel.set_background_color(theme.frame);
+    }
     for button in [&ui.tabs_edge.0, &ui.beside_tabs.0, &ui.bar_edge.0, &ui.rail_edge.0] {
         button.set_background_color(0);
     }
@@ -4051,7 +4055,8 @@ fn place(shell: &Shell, ui: &Ui) {
     ui.bar_card.place(theme, if shell.prompt.is_some() { prompt } else { bar }, shell.bar_open);
 
     ui.page_corners.place(&ui.main, &window, shell.has_sheet(), window.width);
-    tiles::place(shell, ui, theme, &window);
+    let uncovered = if shell.panel_visible() && !shell.bare { x } else { window.width };
+    tiles::place(shell, ui, theme, &window, uncovered);
     ui.panel_corners.place(&ui.panel_frame, &window, shell.panel_visible() && !shell.bare, rail);
 
     let rail_floats = settings::current().hide_rail;

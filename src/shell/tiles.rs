@@ -380,14 +380,15 @@ pub fn render(shell: &Shell, ui: &Ui, theme: Theme) {
     ui.turn_tiles_pill.view.set_visible(is_tiled as _);
 }
 
-pub fn place(shell: &Shell, ui: &Ui, theme: Theme, window: &Rect) {
+/// The app panel covers the pages past `uncovered`, but not their corners, which lie on top.
+pub fn place(shell: &Shell, ui: &Ui, theme: Theme, window: &Rect, uncovered: i32) {
     let tiles = shell.shown_tabs();
     let away = Rect { x: -1, y: 0, width: 1, height: 1 };
     // The sheet has its own corners.
     let rounded = !shell.bare && (tiles.len() > 1 || !shell.has_sheet());
     for (index, corners) in ui.tiles.corners.iter().enumerate() {
         let frame = tiles.get(index).map(|tab| &tab.tile.frame);
-        corners.place(frame.unwrap_or(&ui.pages), window, frame.is_some() && rounded, window.width);
+        corners.place(frame.unwrap_or(&ui.pages), window, frame.is_some() && rounded, uncovered);
     }
 
     let pages = ui.pages.bounds_in_screen();

@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.0](https://github.com/viicslen/litura/compare/v0.1.1...v0.2.0) (2026-12-30)
+
+
+### Features
+
+* close a web app from its own header ([d483631](https://github.com/viicslen/litura/commit/d483631b388582831c91a7e6cf732965dc7affbd))
+
+
+### Bug Fixes
+
+* move the open web app aside while the side panel's bar shows ([7e3e60b](https://github.com/viicslen/litura/commit/7e3e60be5082944e7b8065eebc6f89d93153e63c))
+* stop the side panel's bar from covering the open web app ([#22](https://github.com/viicslen/litura/issues/22)) ([fef64c2](https://github.com/viicslen/litura/commit/fef64c24a7374f9e63f4eeab278fd7d3fbd6cbc1))
+
 ## [0.1.1](https://github.com/viicslen/litura/compare/v0.1.0...v0.1.1) (2026-12-30)
 
 

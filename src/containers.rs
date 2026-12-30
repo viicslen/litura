@@ -147,14 +147,15 @@ pub fn set_color(id: u32, color: usize) {
 /// Deletes what the container stored. To keep the container itself, it gets a new and empty profile. Its tabs have to
 /// be closed first.
 pub fn delete(id: u32, keeps_container: bool) {
-    let (folder, profile) = change(|state| {
+    let (folder, context) = change(|state| {
         let new_id = state.free_id();
         if keeps_container {
             state.list.iter_mut().filter(|own| own.id == id).for_each(|own| own.id = new_id);
         } else {
             state.list.retain(|own| own.id != id);
         }
-        (folder(&state.folder, id), state.profiles.remove(&id))
+        // The profile stays known, because a download can go on in it.
+        (folder(&state.folder, id), state.profiles.get(&id).and_then(|profile| profile.context.clone()))
     });
     if !folder.exists() {
         return;
@@ -163,7 +164,7 @@ pub fn delete(id: u32, keeps_container: bool) {
         eprintln!("Could not mark {} for deletion: {error}", folder.display());
     }
     // The rest waits for the end of the program, but the sign-ins shouldn't.
-    if let Some(cookies) = profile.and_then(|profile| profile.context?.cookie_manager(None)) {
+    if let Some(cookies) = context.and_then(|context| context.cookie_manager(None)) {
         cookies.delete_cookies(None, None, None);
     }
 }
@@ -243,8 +244,9 @@ wrap_request_context_handler! {
     }
 }
 
-/// Nothing until pages can open in it.
+/// Nothing until pages can open in it, and once it's deleted.
 pub fn context(id: u32) -> Option<RequestContext> {
+    get(id)?;
     STATE.with_borrow(|state| state.profiles.get(&id).filter(|profile| profile.is_ready)?.context.clone())
 }
 
@@ -253,7 +255,7 @@ pub fn open_contexts() -> Vec<RequestContext> {
     ids.into_iter().filter_map(context).collect()
 }
 
-/// The container that a page is in.
+/// The container that a page is in, even a deleted one.
 pub fn of(browser: &Browser) -> Option<u32> {
     let own = browser.host()?.request_context()?;
     STATE.with_borrow(|state| {

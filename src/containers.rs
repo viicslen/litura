@@ -11,11 +11,21 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     rc::Rc,
+    time::SystemTime,
 };
 
 const PREFIX: &str = "Container-";
 const DELETED: &str = "deleted";
 const LONGEST_NAME: usize = 40;
+/// Folders of a profile that only extensions store something in.
+const EXTENSION_DATA: [&str; 6] = [
+    "Local Extension Settings",
+    "Sync Extension Settings",
+    "DNR Extension Rules",
+    "Extension Rules",
+    "Extension Scripts",
+    "Extension State",
+];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Container {
@@ -266,7 +276,7 @@ pub fn of(browser: &Browser) -> Option<u32> {
     })
 }
 
-/// Gives a profile that isn't open the extensions of the main one. What they stored stays separate.
+/// Gives a profile that isn't open the extensions of the main one, and a copy of what they stored there.
 fn share_extensions(main: &Path, own: &Path) -> io::Result<()> {
     fs::create_dir_all(own)?;
     let files = own.join("Extensions");
@@ -275,6 +285,9 @@ fn share_extensions(main: &Path, own: &Path) -> io::Result<()> {
     }
     if main.join("Extensions").exists() {
         link_all(&main.join("Extensions"), &files)?;
+    }
+    if let Err(error) = copy_extension_data(main, own) {
+        eprintln!("Could not copy what extensions stored to a container: {error}");
     }
     for name in ["Preferences", "Secure Preferences"] {
         let Ok(text) = fs::read(main.join(name)) else { continue };
@@ -297,6 +310,75 @@ fn link_all(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A copy, because Chromium can't open the same database in two profiles. It replaces what `own` had.
+// shortcut: leaves out localStorage, which websites and extensions have in one database. Copy it through a page of the
+// extension if one needs it.
+fn copy_extension_data(main: &Path, own: &Path) -> io::Result<()> {
+    let partial = own.join("Extension Data.partial");
+    let mut copied = Ok(false);
+    for _ in 0..10 {
+        copied = copy_unchanged(main, &partial);
+        if matches!(copied, Ok(true)) {
+            break;
+        }
+    }
+    if !copied? {
+        return Err(io::Error::other("it kept changing"));
+    }
+    for old in extension_data(own) {
+        fs::remove_dir_all(old)?;
+    }
+    fs::create_dir_all(own.join("IndexedDB"))?;
+    for new in extension_data(&partial) {
+        fs::rename(&new, own.join(new.strip_prefix(&partial).unwrap()))?;
+    }
+    fs::remove_dir_all(&partial)
+}
+
+/// Whether nothing changed meanwhile. The main profile is open, and files from different moments make a broken database.
+fn copy_unchanged(main: &Path, to: &Path) -> io::Result<bool> {
+    if to.exists() {
+        fs::remove_dir_all(to)?;
+    }
+    fs::create_dir_all(to)?;
+    let state = || {
+        let mut files = Vec::new();
+        extension_data(main).iter().try_for_each(|folder| list_files(folder, &mut files))?;
+        io::Result::Ok(files)
+    };
+    let files = state()?;
+    for (file, _) in &files {
+        let to = to.join(file.strip_prefix(main).unwrap());
+        fs::create_dir_all(to.parent().unwrap())?;
+        fs::copy(file, to)?;
+    }
+    Ok(state()? == files)
+}
+
+/// The folders in a profile with what extensions stored. Those in `IndexedDB` are beside the ones of websites.
+fn extension_data(profile: &Path) -> Vec<PathBuf> {
+    let databases = fs::read_dir(profile.join("IndexedDB")).into_iter().flatten().flatten();
+    let own = databases.filter(|entry| entry.file_name().to_string_lossy().starts_with("chrome-extension_"));
+    let folders = EXTENSION_DATA.iter().map(|name| profile.join(name)).filter(|folder| folder.exists());
+    folders.chain(own.map(|entry| entry.path())).collect()
+}
+
+/// Each with its size and when it changed. Not for the logs of databases: they only grow, and any beginning of one is
+/// valid.
+fn list_files(folder: &Path, files: &mut Vec<(PathBuf, Option<(u64, SystemTime)>)>) -> io::Result<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let about = entry.metadata()?;
+        if about.is_dir() {
+            list_files(&entry.path(), files)?;
+        } else {
+            let is_log = entry.path().extension().is_some_and(|extension| extension == "log");
+            files.push((entry.path(), if is_log { None } else { Some((about.len(), about.modified()?)) }));
+        }
+    }
+    Ok(())
+}
+
 /// The preferences in `own`, but with the list of extensions in `main`.
 fn with_extensions_of(main: &[u8], own: &[u8]) -> Option<String> {
     let [extensions, settings] = ["extensions", "settings"].map(CefString::from);
@@ -309,7 +391,7 @@ fn with_extensions_of(main: &[u8], own: &[u8]) -> Option<String> {
     for id in ids {
         let Some(extension) = listed.dictionary(Some(&id.as_str().into())) else { continue };
         // These describe files of the main profile. With them, Chromium would never start the background script here.
-        for key in ["service_worker_registration_info", "serviceworkerevents", "dnr_dynamic_ruleset"] {
+        for key in ["service_worker_registration_info", "serviceworkerevents"] {
             extension.remove(Some(&key.into()));
         }
     }
@@ -369,6 +451,34 @@ mod tests {
         assert_eq!(fs::read_to_string(own.join("a/1.0_0/manifest.json")).unwrap(), "{}");
         fs::remove_dir_all(&own).unwrap();
         assert!(main.join("manifest.json").exists());
+        fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn data_of_extensions_replaces_the_old_and_spares_websites() {
+        let parent = parent("data");
+        let (main, own) = (parent.join("main"), parent.join("own"));
+        let write = |file: PathBuf, text: &str| {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        write(main.join("Local Extension Settings/a/1.log"), "new");
+        write(main.join("IndexedDB/chrome-extension_a_0.indexeddb.leveldb/1.log"), "new");
+        write(main.join("IndexedDB/https_a.example_0.indexeddb.leveldb/1.log"), "main");
+        write(own.join("Local Extension Settings/a/2.log"), "old");
+        write(own.join("Extension State/2.log"), "old");
+        write(own.join("IndexedDB/https_b.example_0.indexeddb.leveldb/1.log"), "own");
+        copy_extension_data(&main, &own).unwrap();
+        let mut files = Vec::new();
+        list_files(&own, &mut files).unwrap();
+        let mut left: Vec<_> = files.iter().map(|(file, _)| file.strip_prefix(&own).unwrap()).collect();
+        left.sort();
+        let expected = [
+            "IndexedDB/chrome-extension_a_0.indexeddb.leveldb/1.log",
+            "IndexedDB/https_b.example_0.indexeddb.leveldb/1.log",
+            "Local Extension Settings/a/1.log",
+        ];
+        assert_eq!(left, expected.map(Path::new));
         fs::remove_dir_all(&parent).unwrap();
     }
 }

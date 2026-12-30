@@ -86,7 +86,11 @@
     return place;
   };
   const pickUp = (slot, pointer) => {
+    // A new list would replace this row, so it waits until this one is dropped too.
+    const waiting = late;
+    late = undefined;
     putDown(true);
+    late = waiting;
     slot.classList.add('lifted');
     lift = { slot, pointer, from: tell(slot, '. Use the arrow keys to move it, Space to drop it or Escape to cancel.') };
   };
@@ -140,7 +144,7 @@
     };
     grip.onpointerup = () => lift?.pointer && putDown(true);
     grip.onpointercancel = () => putDown(false);
-    grip.onblur = () => putDown(true);
+    grip.onblur = () => lift?.slot === slot && putDown(true);
     // Only from the keyboard or a screen reader. The pointer has dropped the app by then.
     grip.onclick = event => {
       if (event.detail === 0) lift ? putDown(true) : pickUp(slot);

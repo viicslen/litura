@@ -53,6 +53,8 @@ pub const BLANK: &str = "about:blank";
 pub const ERROR_PAGE: &str = "data:text/html;charset=utf-8,";
 
 const BAR_WIDTH: i32 = BUTTON_SIZE + 2 * GAP;
+/// Among the parts of the window, from the left.
+const RAIL_PLACE: i32 = 4;
 const TOP_BAR_HEIGHT: i32 = BUTTON_SIZE + 2 * GAP;
 /// Of the address bar while it floats over the page alone.
 const PROMPT_WIDTH: i32 = 640;
@@ -228,7 +230,7 @@ enum Action {
     SendAnswers,
     DropApp(u32),
     CheckHover,
-    CheckBar,
+    CheckEdges,
     UnloadIdle,
     Uncover,
     Frame,
@@ -237,6 +239,7 @@ enum Action {
     SidebarSpace,
     TabsEdge,
     BarEdge,
+    RailEdge,
     TilePlace(usize),
     TileEdge(usize),
     ReopenTab,
@@ -682,6 +685,22 @@ impl Card {
         let radii = (CARD_RADIUS, CARD_RADIUS);
         self.shape.draw(Rounded { width, height, pad: (0, 0), radii, fill, outline });
     }
+
+    /// Like `place`, but fills the height of the window and opens from its right edge.
+    fn place_at_edge(&self, theme: Theme, window: &Rect, width: i32, open: Motion) {
+        let closed = open.value == 0.0 && open.target == 0.0;
+        if self.closed.replace(closed) && closed {
+            return;
+        }
+        let shown = between(1, width, open.value);
+        let x = if closed { -shown } else { window.width - shown };
+        self.overlay.set_bounds(Some(&Rect { x, y: 0, width: shown, height: window.height }));
+        self.view.set_insets(Some(&Insets { right: shown - width, ..Default::default() }));
+        self.view.layout();
+        let (fill, outline) = (theme.card, theme.card_outline);
+        let (pad, radii) = ((0, GAP / 2), (CARD_RADIUS, 0));
+        self.shape.draw(Rounded { width, height: window.height, pad, radii, fill, outline });
+    }
 }
 
 #[derive(Clone)]
@@ -762,6 +781,11 @@ struct Ui {
     panel_corners: Corners,
     cover: OverlayController,
     rail: Panel,
+    /// Floats over the page and holds the rail while that hides by itself.
+    rail_host: Panel,
+    rail_card: Card,
+    /// Notices the pointer at the right while the rail is hidden.
+    rail_edge: (LabelButton, OverlayController),
     /// Take the rail's place while it's hidden: the usual gap beside the page, and room for the button above it.
     rail_gaps: [Panel; 2],
     toggle_rail: LabelButton,
@@ -832,8 +856,8 @@ struct Shell {
     panel_slide: Motion,
     /// Only used while the top bar hides by itself.
     bar_open: Motion,
-    /// Whether `Action::CheckBar` is on its way.
-    bar_due: bool,
+    /// Whether `Action::CheckEdges` is on its way.
+    edges_due: bool,
     /// Set while only the address bar floats over the page.
     prompt: Option<Prompt>,
     rail_hidden: bool,
@@ -971,8 +995,18 @@ impl Shell {
         self.panel_slide.value > 0.0 || self.panel_slide.target > 0.0
     }
 
+    /// Whether the rail takes space beside the page.
     fn rail_visible(&self) -> bool {
-        self.rail_slide.value > 0.0 || self.rail_slide.target > 0.0
+        !settings::current().hide_rail && (self.rail_slide.value > 0.0 || self.rail_slide.target > 0.0)
+    }
+
+    fn hides_rail(&self) -> bool {
+        settings::current().hide_rail && !self.rail_hidden && !self.bare
+    }
+
+    /// The space on the right that the app panel leaves free. A rail that hides by itself floats over the panel.
+    fn rail_space(&self) -> i32 {
+        if settings::current().hide_rail { GAP } else { BAR_WIDTH }
     }
 
     fn hides_bar(&self) -> bool {
@@ -1141,7 +1175,7 @@ impl Shell {
             Side::Panel if self.pinned.tabs => self.widths[Side::Tabs as usize] - BAR_WIDTH,
             _ => 0,
         };
-        (window - 2 * BAR_WIDTH - MIN_PAGE_WIDTH - beside).max(MIN_WIDTHS[side as usize])
+        (window - BAR_WIDTH - self.rail_space() - MIN_PAGE_WIDTH - beside).max(MIN_WIDTHS[side as usize])
     }
 
     /// The widths that fit. The chosen ones come back once the window is large enough again.
@@ -1194,7 +1228,7 @@ impl Shell {
         let mut widths = widths.unwrap_or_default().split(' ').map(|width| width.parse().ok());
         self.widths = DEFAULT_WIDTHS.map(|default| widths.next().flatten().unwrap_or(default));
         self.rail_hidden = has("no rail");
-        let shown = !self.rail_hidden as u8 as f32;
+        let shown = (!self.rail_hidden && !settings::current().hide_rail) as u8 as f32;
         self.rail_slide = Motion { value: shown, target: shown };
         // Private windows copy this file, but have no extensions.
         let extensions = names.lines().filter(|_| !private::is_on()).filter_map(|line| {
@@ -1968,6 +2002,17 @@ fn arrange(ui: &Ui, bare: bool) {
         to.add_child_view_at(Some(&mut View::from(&ui.toolbar)), 0);
     }
     ui.bar_slot.set_visible((hides && !bare) as _);
+    let hides_rail = settings::current().hide_rail;
+    if hides_rail != (ui.rail_host.child_view_count() > 0) {
+        let (window, mut rail) = (Panel::from(&ui.window), View::from(&ui.rail));
+        if hides_rail {
+            window.remove_child_view(Some(&mut rail));
+            ui.rail_host.add_child_view(Some(&mut rail));
+        } else {
+            ui.rail_host.remove_child_view(Some(&mut rail));
+            window.add_child_view_at(Some(&mut rail), RAIL_PLACE);
+        }
+    }
 }
 
 fn escape() {
@@ -2803,6 +2848,8 @@ pub fn run_command(browser: &Browser, command: Command) {
 fn toggle_rail() {
     let reopen = update(|shell| {
         shell.rail_hidden = !shell.rail_hidden;
+        // A rail that hides by itself shows once, so the user sees where it is.
+        shell.rail_slide.target = !shell.rail_hidden as u8 as f32;
         if shell.rail_hidden {
             shell.reopen = shell.open_app.take();
             None
@@ -3003,36 +3050,43 @@ fn check_hover() {
     }
 }
 
-fn watch_bar() {
-    if !update(|shell| std::mem::replace(&mut shell.bar_due, true)) {
-        later(Action::CheckBar, HOVER_DELAY_MS);
+fn watch_edges() {
+    if !update(|shell| std::mem::replace(&mut shell.edges_due, true)) {
+        later(Action::CheckEdges, HOVER_DELAY_MS);
     }
 }
 
-/// Opens the top bar at the pointer, and looks again and again whether it's still in use.
-fn check_bar() {
-    update(|shell| shell.bar_due = false);
-    let Some((shell, ui)) = snapshot().filter(|(shell, _)| shell.hides_bar()) else { return };
-    let was_open = shell.bar_open.target > 0.0;
-    let is_pointed_at = || {
-        if !was_open {
-            return is_hovered(&ui.bar_edge.0);
+/// Opens the top bar or the rail at the pointer, and looks again and again whether they're still in use.
+fn check_edges() {
+    update(|shell| shell.edges_due = false);
+    let Some((shell, ui)) = snapshot() else { return };
+    let is_pointed_at = |edge: &LabelButton, card: &Card, open: Motion| {
+        if open.target == 0.0 {
+            return is_hovered(edge);
         }
-        // The address field keeps the pointer from what lies behind it. But a button that gets enabled looks for itself.
-        let behind = &ui.bar_card.shape.view;
+        // What lies on the card keeps the pointer from it. But a button that gets enabled looks for itself.
+        let behind = &card.shape.view;
         behind.set_enabled(0);
         behind.set_enabled(1);
         is_hovered(behind)
     };
-    let open = shell.holds_bar(&ui) || is_pointed_at();
-    if open != was_open {
-        update(|shell| shell.bar_open.target = open as u8 as f32);
-        // It moves away from under the pointer, which CEF doesn't notice.
-        ui.bar_edge.0.set_state(ButtonState::NORMAL);
+    let (hides_bar, hides_rail) = (shell.hides_bar(), shell.hides_rail());
+    let bar = hides_bar && (shell.holds_bar(&ui) || is_pointed_at(&ui.bar_edge.0, &ui.bar_card, shell.bar_open));
+    let rail = hides_rail && is_pointed_at(&ui.rail_edge.0, &ui.rail_card, shell.rail_slide);
+    let changed = update(|shell| {
+        let set = |motion: &mut Motion, open: bool| {
+            let target = open as u8 as f32;
+            std::mem::replace(&mut motion.target, target) != target
+        };
+        (hides_bar && set(&mut shell.bar_open, bar)) | (hides_rail && set(&mut shell.rail_slide, rail))
+    });
+    if changed {
+        // They move away from under the pointer, which CEF doesn't notice.
+        [&ui.bar_edge.0, &ui.rail_edge.0].iter().for_each(|edge| edge.set_state(ButtonState::NORMAL));
         animate();
     }
-    if open {
-        watch_bar();
+    if bar || rail {
+        watch_edges();
     }
 }
 
@@ -3044,7 +3098,7 @@ fn resize(side: Side) {
         (None, _) => return,
         (Some(Gesture::DoubleClick), _) => DEFAULT_WIDTHS[index],
         (Some(Gesture::Drag(pointer)), Side::Tabs) => pointer + GAP / 2,
-        (Some(Gesture::Drag(pointer)), Side::Panel) => window - BAR_WIDTH - GAP / 2 - pointer,
+        (Some(Gesture::Drag(pointer)), Side::Panel) => window - shell.rail_space() - GAP / 2 - pointer,
     };
     let width = width.clamp(MIN_WIDTHS[index], shell.max_width(side, window));
     if width != shell.widths[index] {
@@ -3294,7 +3348,7 @@ fn run(action: Action) {
             }
         }
         Action::CheckHover => check_hover(),
-        Action::CheckBar => check_bar(),
+        Action::CheckEdges => check_edges(),
         Action::UnloadIdle => unload_idle(),
         Action::Uncover => {
             if let Some((_, ui)) = snapshot() {
@@ -3310,6 +3364,7 @@ fn run(action: Action) {
         Action::SidebarSpace
         | Action::TabsEdge
         | Action::BarEdge
+        | Action::RailEdge
         | Action::TilePlace(_)
         | Action::TileEdge(_)
         | Action::Nothing => {}
@@ -3485,7 +3540,11 @@ fn render() {
         }
         shell.shown_app = shell.open_app.or(shell.shown_app);
         shell.panel_slide.target = shell.open_app.is_some() as u8 as f32;
-        shell.rail_slide.target = !shell.rail_hidden as u8 as f32;
+        if !settings::current().hide_rail {
+            shell.rail_slide.target = !shell.rail_hidden as u8 as f32;
+        } else if shell.bare {
+            shell.rail_slide = Motion::default();
+        }
         let suggested = !shell.suggestions().is_empty();
         shell.suggestions_open.target = suggested as u8 as f32;
         shell.show_downloads &= !shell.downloads.is_empty();
@@ -3504,11 +3563,11 @@ fn render() {
     if let Some((shell, ui)) = snapshot() {
         if !shell.hides_bar() {
             update(|shell| shell.bar_open = Motion::default());
-        } else {
-            if shell.holds_bar(&ui) {
-                update(|shell| shell.bar_open.target = 1.0);
-            }
-            watch_bar();
+        } else if shell.holds_bar(&ui) {
+            update(|shell| shell.bar_open.target = 1.0);
+        }
+        if shell.hides_bar() || shell.hides_rail() {
+            watch_edges();
         }
     }
     show_question();
@@ -3548,6 +3607,7 @@ fn render() {
         &ui.panel,
         &ui.toggle_rail_pill.view,
         &ui.bar_card.view,
+        &ui.rail_card.view,
         &ui.suggestion_card.view,
         &ui.download_card.view,
         &ui.extension_card.view,
@@ -3562,7 +3622,7 @@ fn render() {
         root.set_background_color(0);
         clear_backgrounds(root);
     }
-    for button in [&ui.tabs_edge.0, &ui.beside_tabs.0, &ui.bar_edge.0] {
+    for button in [&ui.tabs_edge.0, &ui.beside_tabs.0, &ui.bar_edge.0, &ui.rail_edge.0] {
         button.set_background_color(0);
     }
     if let Some(cover) = ui.cover.contents_view() {
@@ -3675,18 +3735,20 @@ fn render() {
 
     let panel_takes_space = shell.pinned.panel && shell.panel_visible() && !shell.bare;
     let rail_visible = shell.rail_visible() && !shell.bare;
+    let rail_floats = settings::current().hide_rail;
     let freed = |view: &Panel, takes_space: bool| (view.is_visible() != 0 && !takes_space).then(|| view.bounds());
-    if let Some(first) = freed(&ui.panel_slot, panel_takes_space).or(freed(&ui.rail, rail_visible)) {
+    if let Some(first) = freed(&ui.panel_slot, panel_takes_space).or(freed(&ui.rail, rail_visible || rail_floats)) {
         let rail = ui.rail.bounds();
-        let end = if rail_visible { rail.x } else { rail.x + rail.width };
+        let end = if rail_visible || rail_floats { first.x + first.width } else { rail.x + rail.width };
         ui.cover.set_bounds(Some(&Rect { width: end - first.x, ..first }));
         later(Action::Uncover, REPAINT_MS);
     } else if panel_takes_space || rail_visible && ui.rail.is_visible() == 0 {
         uncover(&ui);
     }
     ui.panel_slot.set_visible(panel_takes_space as _);
-    ui.rail.set_visible(rail_visible as _);
-    for (gap, used) in ui.rail_gaps.iter().zip([true, !settings::current().raised]) {
+    ui.rail.set_visible((rail_visible || rail_floats) as _);
+    let hides_rail = shell.hides_rail();
+    for (gap, used) in ui.rail_gaps.iter().zip([!hides_rail, !settings::current().raised || hides_rail]) {
         gap.set_visible((used && !rail_visible && !shell.bare) as _);
     }
     ui.panel_shape.view.set_visible(!shell.pinned.panel as _);
@@ -3875,7 +3937,7 @@ fn place(shell: &Shell, ui: &Ui) {
 
     ui.group_editor.place(shell, ui, theme, &window);
 
-    let rail = window.width - BAR_WIDTH;
+    let rail = window.width - shell.rail_space();
     let panel_width = GAP + app_width + GAP / 2;
     // The panel slides out from under the rail. One pixel always shows, because CEF gives an unseen page no size.
     let shown = between(1, panel_width, shell.panel_slide.value);
@@ -3918,7 +3980,7 @@ fn place(shell: &Shell, ui: &Ui) {
 
     let main = ui.main.bounds();
     // Reaches below the button for the rail when that floats at the end of the bar, but not below a floating panel.
-    let end = if shell.rail_visible() { main.x + main.width } else { window.width };
+    let end = if shell.rail_visible() || shell.hides_rail() { main.x + main.width } else { window.width };
     let end = if shell.panel_visible() && !shell.pinned.panel { end.min(x) } else { end };
     let bar = Rect { x: main.x, y: 0, width: (end - main.x).max(1), height: TOP_BAR_HEIGHT };
     let prompt_width = PROMPT_WIDTH.min(main.width - 2 * GAP).max(1);
@@ -3933,15 +3995,25 @@ fn place(shell: &Shell, ui: &Ui) {
     tiles::place(shell, ui, theme, &window);
     ui.panel_corners.place(&ui.panel_frame, &window, shell.panel_visible() && !shell.bare, rail);
 
-    let hidden = between(BAR_WIDTH, 0, shell.rail_slide.value);
+    let rail_floats = settings::current().hide_rail;
+    let floating_rail = if rail_floats { shell.rail_slide } else { Motion::default() };
+    ui.rail_card.place_at_edge(theme, &window, BAR_WIDTH, floating_rail);
+    let is_hidden = shell.hides_rail() && shell.rail_slide.target == 0.0;
+    let rail_edge = Rect { x: window.width - GAP, y: 0, width: GAP, height: window.height };
+    ui.rail_edge.1.set_bounds(Some(if is_hidden { &rail_edge } else { &away }));
+    let hidden = if rail_floats { 0 } else { between(BAR_WIDTH, 0, shell.rail_slide.value) };
     for icon in (0..ui.rail.child_view_count() as i32).filter_map(|index| ui.rail.child_view_at(index)) {
         icon.set_position(Some(&Point { x: hidden, y: icon.position().y }));
     }
-    let x = if shell.bare { -BAR_WIDTH } else { rail };
+    // The button comes and goes with a rail that hides by itself.
+    let button_width = if shell.hides_rail() { between(1, BAR_WIDTH, shell.rail_slide.value) } else { BAR_WIDTH };
+    let is_away = shell.bare || is_hidden && shell.rail_slide.value == 0.0;
+    let x = if is_away { -BAR_WIDTH } else { window.width - button_width };
+    ui.toggle_rail_pill.view.set_insets(Some(&Insets { right: button_width - BAR_WIDTH, ..Default::default() }));
     let hides_button = shell.hides_bar() && shell.rail_hidden;
     let bar_shown = if shell.prompt.is_some() { 0.0 } else { shell.bar_open.value };
     let raise = if hides_button { between(TOP_BAR_HEIGHT, 0, bar_shown) } else { 0 };
-    let button = Rect { x, y: GAP - 2 - raise, width: BAR_WIDTH, height: ROW_HEIGHT };
+    let button = Rect { x, y: GAP - 2 - raise, width: button_width, height: ROW_HEIGHT };
     ui.toggle_rail_overlay.set_bounds(Some(&button));
 
     let address = ui.address_pill.view.bounds_in_screen();
@@ -4410,6 +4482,10 @@ fn build(window: &Window) -> Ui {
     let grips = [("Resize Tabs", Side::Tabs), ("Resize Side Panel", Side::Panel)];
     let grips = grips.map(|(name, side)| Grip::new(window, name, Action::Resize(side)));
     let tabs_edge = sensor(Action::TabsEdge);
+    let rail_edge = sensor(Action::RailEdge);
+    let rail_host = panel(None);
+    rail_host.set_to_fill_layout();
+    let rail_card = Card::new(window, &rail_host, false);
     let toggle_rail_overlay = overlay(window, View::from(&toggle_rail_pill.view), false);
 
     let suggestion_rows: Vec<SuggestionRow> = (0..HISTORY).map(suggestion_row).collect();
@@ -4603,6 +4679,9 @@ fn build(window: &Window) -> Ui {
         panel_corners,
         cover,
         rail,
+        rail_host,
+        rail_card,
+        rail_edge,
         add_app,
     };
     uncover(&ui);
@@ -4747,8 +4826,8 @@ wrap_button_delegate! {
             if self.action == Action::TabsEdge {
                 later(Action::CheckHover, 0);
             }
-            if self.action == Action::BarEdge {
-                watch_bar();
+            if matches!(self.action, Action::BarEdge | Action::RailEdge) {
+                watch_edges();
             }
         }
     }

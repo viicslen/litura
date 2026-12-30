@@ -57,6 +57,8 @@ pub struct Settings {
     pub raised: bool,
     /// Whether the top bar only shows while it's in use.
     pub hide_bar: bool,
+    /// Whether the rail with the web apps only shows while it's in use.
+    pub hide_rail: bool,
     /// Whether the tabs come back at the next start.
     pub restore: bool,
     pub save_passwords: bool,
@@ -71,6 +73,7 @@ const DEFAULTS: Settings = Settings {
     appearance: Appearance::System,
     raised: false,
     hide_bar: false,
+    hide_rail: false,
     restore: true,
     save_passwords: true,
     group_by_site: false,
@@ -85,6 +88,7 @@ pub enum Choice {
     Appearance(Appearance),
     Raised(bool),
     HideBar(bool),
+    HideRail(bool),
     Restore(bool),
     SavePasswords(bool),
     GroupBySite(bool),
@@ -98,7 +102,7 @@ pub struct Row {
 }
 
 /// Every setting as the user sees it. The file uses the same names and options, so renaming one resets it.
-pub const ROWS: [Row; 9] = [
+pub const ROWS: [Row; 10] = [
     Row {
         section: "Startup",
         name: "When Litura Opens",
@@ -151,6 +155,12 @@ pub const ROWS: [Row; 9] = [
         options: &[("Always Show", Choice::HideBar(false)), ("Hide Automatically", Choice::HideBar(true))],
     },
     Row {
+        section: "Appearance",
+        name: "Side Panel",
+        note: "Hide Automatically gives the page more space. Your web apps show when you point at the right edge of the window.",
+        options: &[("Always Show", Choice::HideRail(false)), ("Hide Automatically", Choice::HideRail(true))],
+    },
+    Row {
         section: "Memory",
         name: "Unload Idle Pages",
         note: "Frees the memory of pages you’re not using. Pages that play media or have typed text stay loaded.",
@@ -191,6 +201,7 @@ impl Settings {
             Choice::Appearance(appearance) => self.appearance = appearance,
             Choice::Raised(raised) => self.raised = raised,
             Choice::HideBar(hide) => self.hide_bar = hide,
+            Choice::HideRail(hide) => self.hide_rail = hide,
             Choice::Restore(restore) => self.restore = restore,
             Choice::SavePasswords(save) => self.save_passwords = save,
             Choice::GroupBySite(by_site) => self.group_by_site = by_site,

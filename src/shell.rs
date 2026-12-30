@@ -3107,7 +3107,8 @@ fn check_edges() {
     };
     let (hides_bar, hides_rail) = (shell.hides_bar(), shell.hides_rail());
     let bar = hides_bar && (shell.holds_bar(&ui) || is_pointed_at(&ui.bar_edge.0, &ui.bar_card, shell.bar_open));
-    let rail = hides_rail && is_pointed_at(&ui.rail_edge.0, &ui.rail_card, shell.rail_slide);
+    let drags_app = matches!(shell.pressed.or(shell.dragged_item()), Some(Item::App(_)));
+    let rail = hides_rail && (drags_app || is_pointed_at(&ui.rail_edge.0, &ui.rail_card, shell.rail_slide));
     let changed = update(|shell| {
         let set = |motion: &mut Motion, open: bool| {
             let target = open as u8 as f32;

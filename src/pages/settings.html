@@ -247,7 +247,7 @@
         const name = () => containers.find(other => other[0] === id)[1];
         input.setAttribute('aria-label', 'Container Name');
         input.onchange = () => input.value.trim() ? send('rename-container', id, input.value) : (input.value = name());
-        input.onkeydown = event => event.key === 'Enter' && input.blur();
+        input.onkeydown = event => { if (event.key === 'Enter') input.blur(); };
         const select = add(element, 'select');
         colors.forEach(([color]) => add(select, 'option', '', color));
         select.onchange = () => send('color-container', id, select.selectedIndex);

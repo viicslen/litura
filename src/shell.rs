@@ -89,7 +89,7 @@ const DOWNLOADS_MS: i64 = 4000;
 /// Long enough for most drags to end.
 const SAVE_MS: i64 = 1000;
 const FOCUS_MS: i64 = 100;
-/// How long a pinned extension or an edge between tiles may be on its way to another place.
+/// How long a pinned extension, a web app or an edge between tiles may be on its way to another place.
 const DRAG: Duration = Duration::from_secs(5);
 const CLOSED_TABS: usize = 25;
 /// Gives an extension time to react to a page, and asks only once about several changes in a row.
@@ -155,6 +155,8 @@ enum Item {
     /// The place among those that show in the top bar.
     Pin(usize),
     AfterPins,
+    App(u32),
+    AfterApps,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -194,6 +196,10 @@ enum Action {
     OpenAppInTab,
     RemoveOpenApp,
     RemoveApp(u32),
+    MoveApp {
+        id: u32,
+        to: usize,
+    },
     PinTabs,
     PinPanel,
     Resize(Side),
@@ -244,7 +250,7 @@ enum Action {
     TileEdge(usize),
     ReopenTab,
     PrivateWindow,
-    /// Moves the focused pinned extension, or else the active tab.
+    /// Moves the focused pinned extension or web app, or else the active tab.
     Move(isize),
     DropOn {
         item: Item,
@@ -931,7 +937,7 @@ struct Shell {
     pressed: Option<Item>,
     /// The tabs that the user drags in the list.
     lift: Option<Lift>,
-    /// The pinned extension or edge that the pointer left while the button was down, and since when.
+    /// The pinned extension, web app or edge that the pointer left while the button was down, and since when.
     dragged: Option<(Item, Instant)>,
     /// When the last frame was drawn, or nothing while everything stands still.
     last_frame: Option<Instant>,
@@ -1285,6 +1291,14 @@ impl Shell {
         }
         found.retain(|extension| extension.on);
         self.extensions = found;
+    }
+
+    /// A place after the last one means the end.
+    fn move_app(&mut self, id: u32, to: usize) {
+        if let Some(from) = self.apps.iter().position(|app| app.id == id) {
+            let app = self.apps.remove(from);
+            self.apps.insert(to.min(self.apps.len()), app);
+        }
     }
 
     fn save_apps(&self) {
@@ -2227,6 +2241,26 @@ fn remove_app(id: u32) {
     render();
 }
 
+fn move_app(id: u32, to: usize) {
+    update(|shell| shell.move_app(id, to));
+    let Some((shell, ui)) = snapshot() else { return };
+    for (index, app) in shell.apps.iter().enumerate() {
+        ui.rail.reorder_child_view(Some(&mut View::from(&app.pill.view)), index as i32);
+    }
+    shell.save_apps();
+    render();
+}
+
+/// Moves the app whose button has the focus, if one has it.
+fn step_app(step: isize) -> bool {
+    let Some((shell, _)) = snapshot() else { return false };
+    let Some(from) = shell.apps.iter().position(|app| app.button.has_focus() != 0) else { return false };
+    if let Some(to) = from.checked_add_signed(step).filter(|to| *to < shell.apps.len()) {
+        move_app(shell.apps[from].id, to);
+    }
+    true
+}
+
 /// Unloads an app's page but keeps the app on the rail.
 fn drop_app(id: u32) {
     let Some((_, ui)) = snapshot() else { return };
@@ -2805,6 +2839,7 @@ pub fn run_command(browser: &Browser, command: Command) {
             None
         }
         Command::RemoveApp(id) => Some(Action::RemoveApp(id)),
+        Command::MoveApp { id, to } => Some(Action::MoveApp { id, to }),
         Command::Tabs(command) => {
             tab_list::run(browser, &command);
             None
@@ -3072,7 +3107,8 @@ fn check_edges() {
     };
     let (hides_bar, hides_rail) = (shell.hides_bar(), shell.hides_rail());
     let bar = hides_bar && (shell.holds_bar(&ui) || is_pointed_at(&ui.bar_edge.0, &ui.bar_card, shell.bar_open));
-    let rail = hides_rail && is_pointed_at(&ui.rail_edge.0, &ui.rail_card, shell.rail_slide);
+    let drags_app = matches!(shell.pressed.or(shell.dragged_item()), Some(Item::App(_)));
+    let rail = hides_rail && (drags_app || is_pointed_at(&ui.rail_edge.0, &ui.rail_card, shell.rail_slide));
     let changed = update(|shell| {
         let set = |motion: &mut Motion, open: bool| {
             let target = open as u8 as f32;
@@ -3135,7 +3171,7 @@ fn run(action: Action) {
     match action {
         Action::ReopenTab => reopen_tab(),
         Action::PrivateWindow => private::open_window(),
-        Action::Move(step) if step_pin(step) => {}
+        Action::Move(step) if step_pin(step) || step_app(step) => {}
         Action::Move(step) => groups::move_active(step),
         Action::DropOn { item, target } => match (item, target) {
             (item, Item::Tile(place)) => tiles::drop_on(item, place),
@@ -3147,6 +3183,11 @@ fn run(action: Action) {
                 update(|shell| shell.move_pin(from, usize::MAX));
                 render();
             }
+            (Item::App(id), Item::App(target)) => {
+                let to = SHELL.with_borrow(|shell| shell.apps.iter().position(|app| app.id == target));
+                to.into_iter().for_each(|to| move_app(id, to));
+            }
+            (Item::App(id), Item::AfterApps) => move_app(id, usize::MAX),
             _ => {}
         },
         Action::ToggleMute(id) => toggle_mute(id),
@@ -3256,6 +3297,7 @@ fn run(action: Action) {
             }
         }
         Action::RemoveApp(id) => remove_app(id),
+        Action::MoveApp { id, to } => move_app(id, to),
         Action::ToggleRail => toggle_rail(),
         Action::AddressEdited => address_edited(),
         Action::FetchSearches => fetch_searches(),
@@ -3757,7 +3799,7 @@ fn render() {
         app.button.set_image(ButtonState::NORMAL, app.icon.as_ref().map(|icon| icon.image.clone()).as_mut());
         let initial = || app.app.name.chars().next().map(|first| first.to_uppercase().to_string());
         set_label(&app.button, &app.icon.is_none().then(initial).flatten().unwrap_or_default());
-        app.pill.choose(shell.open_app == Some(app.id));
+        app.pill.choose(shell.dragged_item() == Some(Item::App(app.id)) || shell.open_app == Some(app.id));
         if shown {
             set_label(&ui.panel_title, &app.app.name);
         }
@@ -4807,6 +4849,8 @@ wrap_button_delegate! {
             match self.action {
                 Action::OpenPinnedExtension(index) => touched(Item::Pin(index), state),
                 Action::ToggleExtensions if state == ButtonState::HOVERED => touched(Item::AfterPins, state),
+                Action::ToggleApp(id) => touched(Item::App(id), state),
+                Action::AddApp if state == ButtonState::HOVERED => touched(Item::AfterApps, state),
                 Action::TileEdge(index) => touched(Item::TileEdge(index), state),
                 Action::TilePlace(place) if state == ButtonState::HOVERED => touched(Item::Tile(place), state),
                 // The button was released where nothing can be dropped.

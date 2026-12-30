@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.1](https://github.com/viicslen/litura/compare/v0.3.0...v0.3.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* give containers the data of extensions too ([6043f84](https://github.com/viicslen/litura/commit/6043f84dc579af5c6469f9296bcc774e57cde8c3))
+* keep extensions set up and signed in inside containers ([#26](https://github.com/viicslen/litura/issues/26)) ([6043f84](https://github.com/viicslen/litura/commit/6043f84dc579af5c6469f9296bcc774e57cde8c3))
+
 ## [0.3.0](https://github.com/viicslen/litura/compare/v0.2.0...v0.3.0) (2026-12-30)
 
 

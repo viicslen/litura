@@ -835,6 +835,8 @@ struct Shell {
     typed: String,
     address_text: String,
     visited: Vec<Suggestion>,
+    /// Of the visited pages, by site.
+    visited_icons: HashMap<String, Icon>,
     /// Whether the address bar searches the history.
     history: bool,
     searches: Vec<String>,
@@ -986,9 +988,17 @@ impl Shell {
         self.visited.iter().cloned().chain(searches).take(SUGGESTIONS).collect()
     }
 
+    fn show_visited(&mut self, visited: Vec<Suggestion>) {
+        let urls = visited.iter().take(HISTORY).map(|page| page.url.as_str());
+        let icons = history::icons(&self.data_dir.join("Default"), urls);
+        self.visited_icons = icons.into_iter().filter_map(|(site, png)| Some((site, Icon::new(&png)?))).collect();
+        self.visited = visited;
+    }
+
     fn close_suggestions(&mut self) {
         self.history = false;
         self.visited.clear();
+        self.visited_icons.clear();
         self.searches.clear();
         self.searched.clear();
         self.chosen = None;
@@ -2223,7 +2233,7 @@ fn address_edited() {
     update(|shell| {
         // The last searches stay while they still fit, so the list doesn't flicker.
         shell.searches.retain(|search| can_search && search.starts_with(&start));
-        shell.visited = visited;
+        shell.show_visited(visited);
         shell.chosen = None;
         shell.address_text = text.clone();
         shell.typed = text;
@@ -2375,7 +2385,7 @@ fn toggle_history() {
     let visited = suggestions::recent(&shell.data_dir.join("Default/History"), "");
     update(|shell| {
         shell.history = true;
-        shell.visited = visited;
+        shell.show_visited(visited);
     });
     ui.address.request_focus();
     render();
@@ -3648,11 +3658,13 @@ fn render() {
         row.pill.view.set_visible(suggestion.is_some() as _);
         row.pill.choose(shell.chosen == Some(index));
         let Some(Suggestion { text, url, title, note, bookmarked }) = suggestion else { continue };
-        let glyph = match title {
-            None => paint::SEARCH,
-            Some(_) if url == suggestions::ALL_HISTORY => paint::OPEN,
-            Some(_) if *bookmarked => paint::STAR,
-            Some(_) => paint::PAGE,
+        let icon = shell.visited_icons.get(history::site(url)).map(|icon| icon.image.clone());
+        let glyph = |lines| paint::glyph(lines, theme.foreground);
+        let mut image = match title {
+            None => glyph(paint::SEARCH),
+            Some(_) if url == suggestions::ALL_HISTORY => glyph(paint::OPEN),
+            Some(_) if *bookmarked => icon.or_else(|| glyph(paint::STAR)),
+            Some(_) => icon.or_else(|| glyph(paint::PAGE)),
         };
         let label = title.as_ref().unwrap_or(text);
         let name = match title {
@@ -3660,7 +3672,7 @@ fn render() {
             Some(title) if note.is_empty() => title.clone(),
             Some(title) => format!("{title}, {note}"),
         };
-        row.title.set_image(ButtonState::NORMAL, paint::glyph(glyph, theme.foreground).as_mut());
+        row.title.set_image(ButtonState::NORMAL, image.as_mut());
         set_label(&row.title, label);
         row.title.set_accessible_name(Some(&CefString::from(name.as_str())));
         set_label(&row.url, note);

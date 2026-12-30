@@ -43,6 +43,7 @@ pub struct Saved {
     pub active: bool,
     pub group: Option<u32>,
     pub tiling: Option<Tiling>,
+    pub container: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -59,24 +60,23 @@ impl Saved {
         let returns = address::is_web(url) || url.starts_with("file://") || pages::Page::at(url).is_some();
         // Neither may contain what separates them in the file.
         let clean = |text: &str| text.replace(char::is_control, " ");
-        returns.then(|| Self { url: clean(url), title: clean(title), active, group: None, tiling: None })
+        returns.then(|| Self { url: clean(url), title: clean(title), active, ..Default::default() })
     }
 }
 
-/// One tab per line, with its group at the end and then how it's tiled. A star marks the active one. Lines without a
-/// tab character are about groups, and older versions skip them.
+/// One tab per line, with its group at the end, then how it's tiled and its container. A star marks the active one.
+/// Lines without a tab character are about groups, and older versions skip them.
 pub fn write(session: &Session) -> String {
     let group = |Group { id, name, collapsed, color }: &Group| {
         format!("group {id} {}:{color} {name}\n", if *collapsed { "collapsed" } else { "expanded" })
     };
     let site = |site: &String| format!("collapsed {site}\n");
-    let tab = |Saved { url, title, active, group, tiling }: &Saved| {
-        let group = group.map(|id| id.to_string()).unwrap_or_default();
+    let tab = |Saved { url, title, active, group, tiling, container }: &Saved| {
+        let id = |id: &Option<u32>| id.map(|id| id.to_string()).unwrap_or_default();
         let tiling = tiling
-            .map(|Tiling { id, share, stacked }| format!("\t{id} {share}{}", if stacked { " stacked" } else { "" }));
-        let tiling = tiling.unwrap_or_default();
-        let group = if group.is_empty() && tiling.is_empty() { group } else { format!("\t{group}{tiling}") };
-        format!("{}{url}\t{title}{group}\n", if *active { "*" } else { "" })
+            .map(|Tiling { id, share, stacked }| format!("{id} {share}{}", if stacked { " stacked" } else { "" }));
+        let more = format!("\t{}\t{}\t{}", id(group), tiling.unwrap_or_default(), id(container));
+        format!("{}{url}\t{title}{}\n", if *active { "*" } else { "" }, more.trim_end_matches('\t'))
     };
     let groups = session.groups.iter().map(group);
     groups.chain(session.collapsed_sites.iter().map(site)).chain(session.tabs.iter().map(tab)).collect()
@@ -98,9 +98,10 @@ fn read(text: &str) -> Session {
             let (active, url) = url.strip_prefix('*').map_or((false, url), |url| (true, url));
             let (title, group) = title.split_once('\t').unwrap_or((title, ""));
             let (group, tiling) = group.split_once('\t').unwrap_or((group, ""));
-            let (group, tiling) = (group.parse().ok(), Tiling::read(tiling));
+            let (tiling, container) = tiling.split_once('\t').unwrap_or((tiling, ""));
+            let (group, tiling, container) = (group.parse().ok(), Tiling::read(tiling), container.parse().ok());
             let saved = Saved::new(url, title, active);
-            session.tabs.extend(saved.map(|saved| Saved { group, tiling, ..saved }));
+            session.tabs.extend(saved.map(|saved| Saved { group, tiling, container, ..saved }));
         } else if let Some(group) = line.strip_prefix("group ") {
             session.groups.extend(read_group(group));
         } else if let Some(site) = line.strip_prefix("collapsed ") {
@@ -134,6 +135,8 @@ mod tests {
             Saved { group: Some(7), ..saved("Two\tparts\nhere") },
             Saved { group: Some(7), tiling: Some(tiling), ..saved("") },
             Saved { tiling: Some(Tiling { stacked: false, ..tiling }), ..saved("") },
+            Saved { container: Some(4), ..saved("") },
+            Saved { group: Some(7), tiling: Some(tiling), container: Some(4), ..saved("All") },
             Saved::new("litura://history/", "", true).unwrap(),
         ];
         assert_eq!(tabs[0].title, "Two parts here");

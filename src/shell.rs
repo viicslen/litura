@@ -6,7 +6,7 @@
 use crate::{
     address,
     apps::{self, App},
-    bookmarks,
+    bookmarks, containers,
     downloads::{self, Download, State},
     extensions::{self, Extension},
     handlers, history, icon, internal,
@@ -164,6 +164,12 @@ enum Item {
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
     NewTab,
+    NewTabIn(u32),
+    /// Opens the same page in another container, or outside of all.
+    OpenTabIn {
+        id: u32,
+        container: Option<u32>,
+    },
     /// Asks for the address first while the top bar is hidden.
     PromptTab,
     ShowTab(u32),
@@ -619,6 +625,7 @@ struct Tab {
     group: Option<u32>,
     tile: Tile,
     tiling: Option<Tiling>,
+    container: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -1119,7 +1126,7 @@ impl Shell {
         }
         let saved = |tab: &Tab| {
             let saved = Saved::new(&tab.page.url, &tab.page.title, self.active == Some(tab.id))?;
-            Some(Saved { group: tab.group, tiling: tab.tiling, ..saved })
+            Some(Saved { group: tab.group, tiling: tab.tiling, container: tab.container, ..saved })
         };
         session::write(&Session {
             groups: self.groups.clone(),
@@ -1429,31 +1436,50 @@ impl Icon {
     }
 }
 
+/// The tabs of the last session need their containers from the start.
 pub fn open_window(data_dir: PathBuf, urls: Vec<String>) {
-    window_create_top_level(Some(&mut ShellWindow::new(data_dir, urls)));
+    let saved = if settings::current().restore { session::load(&data_dir.join("session")).tabs } else { Vec::new() };
+    let mut containers: Vec<u32> = saved.iter().filter_map(|tab| tab.container).collect();
+    containers.sort();
+    containers.dedup();
+    containers::open_all(containers, move || {
+        window_create_top_level(Some(&mut ShellWindow::new(data_dir, urls)));
+    });
 }
 
 /// Another start of the program passed these on.
 pub fn open_from_outside(urls: Vec<String>) {
     let Some((_, ui)) = snapshot() else { return };
     leave_full_screen();
-    urls.iter().for_each(|url| open_tab(url, true));
+    urls.iter().for_each(|url| open_tab(url, None, true));
     if ui.window.is_minimized() != 0 {
         ui.window.restore();
     }
     ui.window.activate();
 }
 
-pub fn open_tab(url: &str, foreground: bool) {
+/// Pages of the browser itself only open outside containers.
+pub fn open_tab(url: &str, container: Option<u32>, foreground: bool) {
     if address::needs_chrome(url) {
         let Some((shell, ui)) = snapshot() else { return };
         match shell.tabs.iter().find(|tab| tab.page.is_chrome()) {
             Some(tab) => select_tab(tab.id),
-            None => add_tab(ui.chrome.clone(), url.into(), true),
+            None => add_tab(ui.chrome.clone(), url.into(), None, true),
         }
         load_chrome(&ui.chrome, url);
-    } else if let Some(view) = handlers::create_view(url, RuntimeStyle::ALLOY) {
-        add_tab(view, url.into(), foreground);
+        return;
+    }
+    let container = container.filter(|_| !pages::has_scheme(url));
+    match container {
+        Some(id) if containers::context(id).is_none() => {
+            let url = url.to_owned();
+            containers::open(id, move || open_tab(&url, Some(id), foreground));
+        }
+        _ => {
+            if let Some(view) = handlers::create_view(url, RuntimeStyle::ALLOY, container) {
+                add_tab(view, url.into(), container, foreground);
+            }
+        }
     }
 }
 
@@ -1505,9 +1531,9 @@ pub fn open_tab_later(url: String) {
     post_task(ThreadId::UI, Some(&mut OpenTab::new(url)));
 }
 
-pub fn add_tab(view: BrowserView, url: String, foreground: bool) {
+pub fn add_tab(view: BrowserView, url: String, container: Option<u32>, foreground: bool) {
     let index = SHELL.with_borrow(|shell| shell.tabs.len());
-    let Some(id) = insert_tab(Page::new(view.clone(), url), index) else { return };
+    let Some(id) = insert_tab(Page::new(view.clone(), url), container, index) else { return };
     if view.runtime_style() != RuntimeStyle::CHROME
         && let Some((shell, _)) = snapshot()
         && let Some(tab) = shell.tabs.iter().find(|tab| tab.id == id)
@@ -1519,9 +1545,9 @@ pub fn add_tab(view: BrowserView, url: String, foreground: bool) {
 
 /// Adds a tab whose page only loads once the user selects it.
 fn add_waiting_tab(saved: &Saved, icon: Option<Icon>, index: usize) -> Option<u32> {
-    let view = handlers::create_view(&saved.url, RuntimeStyle::ALLOY)?;
+    let view = handlers::create_view(&saved.url, RuntimeStyle::ALLOY, saved.container)?;
     let page = Page { title: saved.title.clone(), icon, waiting: true, ..Page::new(view, saved.url.clone()) };
-    let id = insert_tab(page, index)?;
+    let id = insert_tab(page, saved.container, index)?;
     update(|shell| {
         shell.tabs[index].group = saved.group;
         shell.restore_tiling(index, saved.tiling);
@@ -1535,6 +1561,7 @@ fn restore_tabs() {
         return;
     }
     let Session { groups, collapsed_sites, tabs: mut saved } = session::load(&shell.data_dir.join("session"));
+    saved.retain(|tab| tab.container.is_none_or(|id| containers::context(id).is_some()));
     // New ids, because apps already have some of the saved ones.
     let ids: HashMap<u32, u32> = groups.iter().map(|group| (group.id, update(Shell::next_id))).collect();
     saved.iter_mut().for_each(|tab| tab.group = tab.group.and_then(|id| ids.get(&id).copied()));
@@ -1542,10 +1569,16 @@ fn restore_tabs() {
         shell.groups = groups.into_iter().map(|group| Group { id: ids[&group.id], ..group }).collect();
         shell.collapsed_sites = collapsed_sites;
     });
-    let icons = history::icons(&shell.data_dir.join("Default"), saved.iter().map(|tab| tab.url.as_str()));
+    let mut icons = HashMap::new();
+    for container in saved.iter().map(|tab| tab.container) {
+        icons.entry(container).or_insert_with(|| {
+            let urls = saved.iter().filter(|tab| tab.container == container).map(|tab| tab.url.as_str());
+            history::icons(&containers::profile(&shell.data_dir, container), urls)
+        });
+    }
     let mut active = None;
     for (index, tab) in saved.iter().enumerate() {
-        let icon = icons.get(history::site(&tab.url)).and_then(|png| Icon::new(png));
+        let icon = icons[&tab.container].get(history::site(&tab.url)).and_then(|png| Icon::new(png));
         let id = add_waiting_tab(tab, icon, index);
         active = if tab.active { id } else { active.or(id) };
     }
@@ -1593,11 +1626,11 @@ fn touched(item: Item, state: ButtonState) {
     }
 }
 
-fn insert_tab(page: Page, index: usize) -> Option<u32> {
+fn insert_tab(page: Page, container: Option<u32>, index: usize) -> Option<u32> {
     let (_, ui) = snapshot()?;
     let id = update(Shell::next_id);
     let tile = if page.is_chrome() { ui.chrome_tile.clone() } else { Tile::new(&ui.pages) };
-    let tab = Tab { id, page, group: None, tile, tiling: None };
+    let tab = Tab { id, page, group: None, tile, tiling: None, container };
     update(|shell| shell.tabs.insert(index, tab));
     Some(id)
 }
@@ -1714,7 +1747,8 @@ fn drop_tab(id: u32) {
     let tab = update(|shell| {
         let tab = shell.tabs.remove(index);
         if let Some(saved) = Saved::new(&tab.page.url, &tab.page.title, false) {
-            shell.closed.push((index, Saved { group: tab.group, tiling: tab.tiling, ..saved }));
+            let (group, tiling, container) = (tab.group, tab.tiling, tab.container);
+            shell.closed.push((index, Saved { group, tiling, container, ..saved }));
             let excess = shell.closed.len().saturating_sub(CLOSED_TABS);
             shell.closed.drain(..excess);
         }
@@ -1746,6 +1780,13 @@ fn drop_tab(id: u32) {
         rest_chrome();
     }
     render();
+}
+
+fn delete_container(id: u32, keeps_container: bool) {
+    let Some((shell, _)) = snapshot() else { return };
+    shell.tabs.iter().filter(|tab| tab.container == Some(id)).for_each(|tab| drop_tab(tab.id));
+    update(|shell| shell.closed.retain(|(_, saved)| saved.container != Some(id)));
+    containers::delete(id, keeps_container);
 }
 
 fn discard(pages: &Panel, tile: Option<&Tile>, page: Page) {
@@ -2166,7 +2207,7 @@ fn toggle_app(id: u32) {
     if let Some(app) = opened
         && app.page.is_none()
     {
-        let Some(view) = handlers::create_view(&app.app.url, RuntimeStyle::ALLOY) else {
+        let Some(view) = handlers::create_view(&app.app.url, RuntimeStyle::ALLOY, None) else {
             return;
         };
         let page = Page::new(view.clone(), app.app.url.clone());
@@ -2235,7 +2276,7 @@ fn add_app() {
 fn open_app_menu() {
     let Some((_, ui)) = snapshot() else { return };
     let entries = [("Open in New Tab", Action::OpenAppInTab, true), ("Remove App", Action::RemoveOpenApp, true)];
-    let Some(mut menu) = tab_list::menu(&entries) else { return };
+    let Some(mut menu) = tab_list::menu(&entries, None) else { return };
     let button = ui.app_menu.bounds_in_screen();
     let below = Point { x: button.x + button.width, y: button.y + button.height };
     ui.window.show_menu(Some(&mut menu), Some(&below), MenuAnchorPosition::TOPRIGHT);
@@ -2311,8 +2352,9 @@ fn open_url(url: String) {
     let Some((shell, _)) = snapshot() else { return };
     let Some(tab) = shell.active_tab() else { return };
     update(Shell::close_suggestions);
-    if shell.prompt == Some(Prompt::NewTab) || address::needs_chrome(&url) || tab.page.is_chrome() {
-        open_tab(&url, true);
+    let leaves_container = tab.container.is_some() && pages::has_scheme(&url);
+    if shell.prompt == Some(Prompt::NewTab) || address::needs_chrome(&url) || tab.page.is_chrome() || leaves_container {
+        open_tab(&url, None, true);
         if close_prompt() {
             render();
         }
@@ -2441,7 +2483,7 @@ fn address_entered() {
 fn prompt_tab() {
     let Some((shell, _)) = snapshot() else { return };
     if !shell.hides_bar() {
-        open_tab(BLANK, true);
+        open_tab(BLANK, None, true);
     } else if shell.prompt == Some(Prompt::NewTab) {
         leave_prompt();
     } else {
@@ -2621,8 +2663,10 @@ fn ask_pinned_badges() {
     update(|shell| shell.badges_due = false);
     let Some((shell, _)) = snapshot() else { return };
     // Asking loads another page where Chromium's own one is, which the user may look at or the active tab may need.
-    let busy =
-        chrome_tab_url().is_some() || shell.active_tab().is_some_and(|tab| pages::Page::at(&tab.page.url).is_some());
+    // It also belongs to the main profile, whose extensions know nothing about the tabs in containers.
+    let busy = shell.active_tab().is_some_and(|tab| tab.container.is_some())
+        || chrome_tab_url().is_some()
+        || shell.active_tab().is_some_and(|tab| pages::Page::at(&tab.page.url).is_some());
     if busy {
         update(|shell| shell.badges.clear());
         render();
@@ -2674,7 +2718,8 @@ fn open_pinned_extension(index: usize) {
 fn open_extension(extension: &Extension) {
     let Some((shell, ui)) = snapshot() else { return };
     close_popup_now();
-    let Some(view) = extensions::create_popup(&extension.id, target(&shell)) else { return };
+    let container = shell.active_tab().and_then(|tab| tab.container);
+    let Some(view) = extensions::create_popup(&extension.id, target(&shell), container) else { return };
     update(|shell| {
         shell.show_extensions = false;
         shell.popup = Some(Page::new(view.clone(), String::new()));
@@ -2752,7 +2797,7 @@ fn open_own_page(page: pages::Page) {
         open_url(page.url().into());
         show_address();
     } else {
-        open_tab(page.url(), true);
+        open_tab(page.url(), None, true);
     }
 }
 
@@ -2811,7 +2856,8 @@ fn send_settings(shell: &Shell) {
         url: app.url.clone(),
         icon: icon.as_ref().map(|icon| icon.png.to_vec()),
     });
-    let script: Rc<str> = pages::settings_script(&shell.setting_rows(), &apps.collect::<Vec<_>>()).into();
+    let (rows, apps) = (shell.setting_rows(), apps.collect::<Vec<_>>());
+    let script: Rc<str> = pages::settings_script(&rows, &apps, &containers::all(), &groups::COLORS).into();
     if update(|shell| std::mem::replace(&mut shell.sent_settings, script.clone())) != script {
         send(shell, pages::Page::Settings, &script);
     }
@@ -2872,6 +2918,22 @@ pub fn run_command(browser: &Browser, command: Command) {
         Command::Tabs(command) => {
             tab_list::run(browser, &command);
             None
+        }
+        Command::AddContainer(name) => {
+            containers::add(&name, containers::all().len() % groups::COLORS.len());
+            Some(Action::Render)
+        }
+        Command::RenameContainer(id, name) => {
+            containers::rename(id, &name);
+            Some(Action::Render)
+        }
+        Command::ColorContainer(id, color) => {
+            containers::set_color(id, color % groups::COLORS.len());
+            Some(Action::Render)
+        }
+        Command::DeleteContainer { id, keeps_container } => {
+            delete_container(id, keeps_container);
+            Some(Action::Render)
         }
         Command::OfferAgain(site) => {
             saving::offer_again(&site);
@@ -2969,18 +3031,20 @@ fn answer(allow: Option<bool>) {
 }
 
 /// Chromium retries some failed downloads, and each try starts like a new one.
-pub fn download_starting(id: u32) {
+pub fn download_starting(id: downloads::Id) {
     SHELL.with_borrow(|shell| shell.downloads.iter().filter(|known| known.id == id).for_each(Download::free_name));
 }
 
 pub fn download_started(browser: &Browser, download: Download) {
+    let in_container = download.id.0.is_some();
     let empty_tab = update(|shell| {
         match shell.downloads.iter_mut().find(|other| other.id == download.id) {
             Some(known) => *known = download,
             None => shell.downloads.push(download),
         }
-        // The page shows it already.
-        shell.show_downloads = !shell.shown_tabs().iter().any(|tab| tab.page.is_own(pages::Page::Downloads));
+        // The page shows it already, unless it's from a container.
+        shell.show_downloads =
+            in_container || !shell.shown_tabs().iter().any(|tab| tab.page.is_own(pages::Page::Downloads));
         shell.tabs.iter().find(|tab| tab.page.url.is_empty() && tab.page.shows(browser)).map(|tab| tab.id)
     });
     // A link that opens a new tab leaves it empty if it turns out to be a download.
@@ -2992,7 +3056,7 @@ pub fn download_started(browser: &Browser, download: Download) {
 
 /// A download without a state was canceled.
 pub fn download_updated(
-    id: u32,
+    id: downloads::Id,
     state: Option<State>,
     received: i64,
     total: i64,
@@ -3069,7 +3133,8 @@ fn remove_download(index: usize) {
 /// What the page removes from Chromium's list also leaves the small one.
 fn forget_downloads(command: &str, values: &[String]) {
     let is_kept = |download: &Download| match command {
-        "remove" => !values.contains(&download.id.to_string()),
+        _ if download.id.0.is_some() => true,
+        "remove" => !values.contains(&download.id.1.to_string()),
         "clear" => download.state == State::Running,
         _ => true,
     };
@@ -3190,7 +3255,13 @@ fn run(action: Action) {
     // These need the part of the interface that full screen hides.
     if matches!(
         action,
-        Action::NewTab | Action::PromptTab | Action::EditAddress | Action::ToggleHistory | Action::OpenPage(_)
+        Action::NewTab
+            | Action::NewTabIn(_)
+            | Action::OpenTabIn { .. }
+            | Action::PromptTab
+            | Action::EditAddress
+            | Action::ToggleHistory
+            | Action::OpenPage(_)
     ) {
         leave_full_screen();
     }
@@ -3277,7 +3348,12 @@ fn run(action: Action) {
             }
         }
         Action::Escape => escape(),
-        Action::NewTab => open_tab(BLANK, true),
+        Action::NewTab => open_tab(BLANK, None, true),
+        Action::NewTabIn(container) => open_tab(BLANK, Some(container), true),
+        Action::OpenTabIn { id, container } => {
+            let url = SHELL.with_borrow(|shell| Some(shell.tabs.iter().find(|tab| tab.id == id)?.page.url.clone()));
+            url.iter().for_each(|url| open_tab(url, container, true));
+        }
         Action::PromptTab => prompt_tab(),
         Action::ShowTab(id) => select_tab(id),
         Action::OpenTabMenu => open_tab_menu(),
@@ -3320,7 +3396,7 @@ fn run(action: Action) {
         Action::AddApp => add_app(),
         Action::ReloadApp => page(true).iter().for_each(Page::reload),
         Action::OpenAppMenu => open_app_menu(),
-        Action::OpenAppInTab => page(true).iter().for_each(|page| open_tab(&page.url, true)),
+        Action::OpenAppInTab => page(true).iter().for_each(|page| open_tab(&page.url, None, true)),
         Action::CloseApp => {
             if let Some(id) = SHELL.with_borrow(|shell| shell.open_app) {
                 toggle_app(id);
@@ -4557,7 +4633,7 @@ fn build(window: &Window) -> Ui {
     let beside_tabs = sensor(Action::TabsEdge);
     let backdrop_overlay = overlay(window, View::from(&backdrop), false);
     // CEF only accepts this kind of page before all others, and the sidebar has one.
-    let chrome = handlers::create_view(BLANK, RuntimeStyle::CHROME).expect("CEF could not create a page");
+    let chrome = handlers::create_view(BLANK, RuntimeStyle::CHROME, None).expect("CEF could not create a page");
     chrome.set_visible(0);
     let chrome_tile = Tile::new(&pages);
     chrome_tile.pages.add_child_view(Some(&mut View::from(&chrome)));
@@ -4783,7 +4859,7 @@ wrap_task! {
 
     impl Task {
         fn execute(&self) {
-            open_tab(&self.url, true);
+            open_tab(&self.url, None, true);
         }
     }
 }
@@ -5023,9 +5099,9 @@ wrap_window_delegate! {
             }
             window.show();
             restore_tabs();
-            self.urls.iter().for_each(|url| open_tab(url, true));
+            self.urls.iter().for_each(|url| open_tab(url, None, true));
             if SHELL.with_borrow(|shell| shell.tabs.is_empty()) {
-                open_tab(BLANK, true);
+                open_tab(BLANK, None, true);
             }
             later(Action::UnloadIdle, IDLE_CHECK_MS);
         }

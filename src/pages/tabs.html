@@ -50,6 +50,10 @@
   .grouped .small { margin-right: 2px; }
   .small:hover { background: color-mix(in srgb, var(--ink) 12%, transparent); }
   body:not(.open) .small { visibility: hidden; }
+  /* The color of the tab's container. */
+  .contained .pill::before {
+    content: ""; position: absolute; inset: 9px auto 9px 2px; width: 3px; border-radius: 2px; background: var(--mark);
+  }
   /* The free place for what the user drags. */
   .vacant .pill {
     border: 1px solid color-mix(in srgb, var(--box, var(--accent)) 70%, transparent);
@@ -114,14 +118,16 @@
     }
     const grouped = row.color !== '';
     const last = grouped && (next?.color !== row.color || next.kind === 'group');
-    const flags = { active: row.active, shown: row.shown, picked: row.picked, faint: row.faint, asks: row.asks, vacant: row.lifted, grouped, last };
+    const flags = { active: row.active, shown: row.shown, picked: row.picked, faint: row.faint, asks: row.asks, vacant: row.lifted, grouped, last, contained: !!row.container };
     element.className = ['row', row.kind, ...Object.keys(flags).filter(name => flags[name])].join(' ');
     element.row = row;
     if (grouped) element.style.setProperty('--box', row.color); else element.style.removeProperty('--box');
     element.style.setProperty('--row-ink', row.ink ?? '');
+    element.style.setProperty('--mark', row.mark ?? '');
     element.querySelector('.name').textContent = row.name;
     const main = element.querySelector('.main');
-    main.setAttribute('aria-label', row.label ?? (row.picked ? row.name + ', selected' : row.name));
+    const container = row.container && row.container + ' container';
+    main.setAttribute('aria-label', row.label ?? [row.name, container, row.picked && 'selected'].filter(Boolean).join(', '));
     if (row.active) main.setAttribute('aria-current', 'true'); else main.removeAttribute('aria-current');
     if (row.kind === 'group' && !row.untiles) main.setAttribute('aria-expanded', row.open);
     drawIcon(element, row);
@@ -213,7 +219,9 @@
   document.documentElement.addEventListener('mouseleave', () => send('hover', 0));
   addEventListener('mouseover', event => {
     const name = event.target.closest?.('.main')?.querySelector('.name');
-    if (name) name.parentNode.title = open && name.scrollWidth > name.clientWidth ? name.textContent : '';
+    if (!name) return;
+    const cut = open && name.scrollWidth > name.clientWidth && name.textContent;
+    name.parentNode.title = [cut, name.closest('.row').row?.container].filter(Boolean).join('\n');
   });
   addEventListener('contextmenu', event => {
     event.preventDefault();

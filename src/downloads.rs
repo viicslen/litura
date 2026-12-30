@@ -1,6 +1,6 @@
 //! Files that pages save. They go to the download folder from Chromium's settings.
 
-use crate::shell;
+use crate::{containers, shell};
 use cef::*;
 use std::{
     cell::RefCell,
@@ -19,9 +19,12 @@ pub enum State {
     Failed(&'static str),
 }
 
+/// Chromium numbers the downloads of each container separately, so the container comes first.
+pub type Id = (Option<u32>, u32);
+
 #[derive(Clone)]
 pub struct Download {
-    pub id: u32,
+    pub id: Id,
     pub browser: i32,
     pub path: PathBuf,
     pub state: State,
@@ -70,7 +73,7 @@ thread_local! {
     /// Addresses that the user wants to save under a name of their choice.
     static SAVE_AS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Those whose place the user is choosing.
-    static CHOOSING: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static CHOOSING: RefCell<Vec<Id>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn save_as(browser: &Browser, url: &str) {
@@ -152,6 +155,7 @@ wrap_download_handler! {
             callback: Option<&mut BeforeDownloadCallback>,
         ) -> i32 {
             let (Some(browser), Some(item), Some(callback)) = (browser, item, callback) else { return 0 };
+            let id = (containers::of(browser), item.id());
             let name = suggested_name.map(CefString::to_string).unwrap_or_default();
             let folder = folder();
             let url = CefString::from(&item.original_url()).to_string();
@@ -159,17 +163,17 @@ wrap_download_handler! {
                 urls.iter().position(|known| *known == url).map(|index| urls.swap_remove(index))
             });
             if choose.is_some() {
-                CHOOSING.with_borrow_mut(|downloads| downloads.push(item.id()));
+                CHOOSING.with_borrow_mut(|downloads| downloads.push(id));
                 let suggested = folder.join(Path::new(&name).file_name().unwrap_or("download".as_ref()));
                 callback.cont(Some(&CefString::from(suggested.to_string_lossy().as_ref())), 1);
                 return 1;
             }
-            shell::download_starting(item.id());
+            shell::download_starting(id);
             let reserved = reserve(&folder, &name);
             let state = if reserved.is_ok() { State::Running } else { State::Failed(NOT_WRITABLE) };
             let path = reserved.as_ref().map_or_else(|_| folder.join(&name), PathBuf::clone);
             let total = item.total_bytes();
-            shell::download_started(browser, Download { id: item.id(), browser: browser.identifier(), path, state, received: 0, total, callback: None });
+            shell::download_started(browser, Download { id, browser: browser.identifier(), path, state, received: 0, total, callback: None });
             match reserved {
                 Ok(path) => callback.cont(Some(&CefString::from(path.to_string_lossy().as_ref())), 0),
                 Err(error) => eprintln!("Could not save a download: {error}"),
@@ -184,18 +188,19 @@ wrap_download_handler! {
             callback: Option<&mut DownloadItemCallback>,
         ) {
             let Some(item) = item else { return };
+            let id = (browser.as_deref().and_then(containers::of), item.id());
             let path = PathBuf::from(CefString::from(&item.full_path()).to_string());
             let chosen = path.is_absolute() || item.is_canceled() != 0;
             let was_choosing = chosen
                 && CHOOSING.with_borrow_mut(|downloads| {
-                    let index = downloads.iter().position(|id| *id == item.id());
+                    let index = downloads.iter().position(|known| *known == id);
                     index.map(|index| downloads.swap_remove(index)).is_some()
                 });
             if let Some(browser) = browser
                 && was_choosing
                 && item.is_canceled() == 0
             {
-                let (id, total) = (item.id(), item.total_bytes());
+                let total = item.total_bytes();
                 let state = State::Running;
                 shell::download_started(browser, Download { id, browser: browser.identifier(), path, state, received: 0, total, callback: None });
             }
@@ -208,7 +213,7 @@ wrap_download_handler! {
             } else {
                 Some(State::Running)
             };
-            shell::download_updated(item.id(), state, item.received_bytes(), item.total_bytes(), callback.cloned());
+            shell::download_updated(id, state, item.received_bytes(), item.total_bytes(), callback.cloned());
         }
     }
 }

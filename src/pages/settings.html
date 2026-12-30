@@ -13,6 +13,24 @@
     background: var(--page); box-shadow: 0 4px 14px #0005; transform: scale(1.02) rotate(.5deg);
   }
   .dragging, .dragging * { cursor: grabbing; user-select: none; }
+  #containers input {
+    flex: 1; min-width: 0; height: 36px; padding: 0 12px; border: 0; border-radius: 10px;
+    font: inherit; color: inherit; background: var(--field);
+  }
+  .note:has(+ #containers) { padding-bottom: 12px; }
+  #containers .row { gap: 8px; }
+  #containers select { width: 120px; }
+  #containers .dot { flex: none; width: 12px; height: 12px; margin-right: 4px; border-radius: 50%; background: var(--dot); }
+  dialog {
+    width: min(420px, calc(100vw - 48px)); padding: 24px; border: 0; border-radius: 16px;
+    background: var(--page); color: inherit; box-shadow: 0 0 0 1px var(--line), 0 16px 48px #0006;
+  }
+  dialog::backdrop { background: #0006; }
+  dialog p { margin: 0 0 8px; overflow-wrap: anywhere; }
+  dialog h2 { overflow-wrap: anywhere; }
+  dialog form { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; }
+  dialog .action { padding: 8px 16px; }
+  .main, .main:hover { padding: 8px 16px; background: var(--accent); color: var(--on-accent); }
   [role=status] { position: fixed; clip-path: inset(50%); }
   @media (prefers-reduced-motion: reduce) { .lifted .row { transform: scale(1.02); } }
 </style>
@@ -22,6 +40,14 @@
 <nav aria-label="Settings"><h1>Settings</h1></nav>
 <main></main>
 <div role="status"></div>
+<dialog aria-labelledby="question">
+  <h2 id="question"></h2>
+  <div id="consequences"></div>
+  <form method="dialog">
+    <button class="action" autofocus>Cancel</button>
+    <button class="main" value="yes"></button>
+  </form>
+</dialog>
 <script src="/page.js"></script>
 <script>
   const nav = document.querySelector('nav');
@@ -179,15 +205,87 @@
     add(add(list, 'div', 'row'), 'div', 'note', hint);
   };
 
+  const dialog = document.querySelector('dialog');
+  const confirm = (question, consequences, action, then) => {
+    dialog.querySelector('h2').textContent = question;
+    dialog.querySelector('#consequences').replaceChildren();
+    consequences.forEach(text => add(dialog.querySelector('#consequences'), 'p', '', text));
+    dialog.querySelector('.main').textContent = action;
+    dialog.returnValue = '';
+    dialog.onclose = () => dialog.returnValue === 'yes' && then();
+    dialog.showModal();
+  };
+  const FOREVER = 'You can’t undo this. Litura deletes the last files when you close it.';
+  let containers;
+  const listContainers = (listed, colors) => {
+    const place = section('Containers');
+    if (!place.querySelector('#containers')) {
+      add(place, 'div', 'note', 'Tabs in a container have their own sign-ins, history and site data. To open one, right-click a tab or the space below the tabs.');
+      const box = add(place, 'div');
+      box.id = 'containers';
+      add(box, 'div');
+      const form = add(box, 'form', 'row');
+      const input = add(form, 'input');
+      Object.assign(input, { placeholder: 'e.g. Work', maxLength: 40, autocomplete: 'off' });
+      input.setAttribute('aria-label', 'Name of the New Container');
+      add(form, 'button', 'action', 'Add Container');
+      form.onsubmit = event => {
+        event.preventDefault();
+        if (!input.value.trim()) return input.focus();
+        send('add-container', input.value);
+        input.value = '';
+      };
+    }
+    const list = place.querySelector('#containers > div');
+    // Rows that show already keep the focus.
+    if (listed.map(([id]) => id).join() !== containers?.map(([id]) => id).join()) {
+      list.replaceChildren();
+      for (const [id] of listed) {
+        const element = add(list, 'div', 'row');
+        add(element, 'div', 'dot');
+        const input = Object.assign(add(element, 'input'), { maxLength: 40, autocomplete: 'off' });
+        const name = () => containers.find(other => other[0] === id)[1];
+        input.setAttribute('aria-label', 'Container Name');
+        input.onchange = () => input.value.trim() ? send('rename-container', id, input.value) : (input.value = name());
+        input.onkeydown = event => { if (event.key === 'Enter') input.blur(); };
+        const select = add(element, 'select');
+        colors.forEach(([color]) => add(select, 'option', '', color));
+        select.onchange = () => send('color-container', id, select.selectedIndex);
+        add(element, 'button', 'action', 'Clear Data').onclick = () => confirm(
+          `Clear the Data of “${name()}”?`,
+          ['This closes the container’s tabs, signs you out of its sites and deletes its history and site data.', FOREVER],
+          'Clear Data', () => send('clear-container', id));
+        add(element, 'button', 'action', 'Delete').onclick = () => confirm(
+          `Delete “${name()}”?`,
+          ['This closes the container’s tabs and deletes the container with its sign-ins, history and site data.', FOREVER],
+          'Delete Container', () => send('delete-container', id));
+      }
+    }
+    containers = listed;
+    listed.forEach(([, name, color], index) => {
+      const element = list.children[index];
+      const [input, select] = element.querySelectorAll('input, select');
+      if (input !== document.activeElement) input.value = name;
+      select.selectedIndex = color;
+      select.setAttribute('aria-label', 'Color of ' + name);
+      element.style.setProperty('--dot', colors[color][1]);
+      const [clear, remove] = element.querySelectorAll('button');
+      clear.setAttribute('aria-label', 'Clear Data of ' + name);
+      remove.setAttribute('aria-label', 'Delete ' + name);
+    });
+  };
+
   const mark = () => {
     const passed = [...sections.values()].filter(({ element }) => element.getBoundingClientRect().top <= 120);
     const current = passed.at(-1) ?? sections.values().next().value;
     sections.forEach(entry => entry.button.toggleAttribute('aria-current', entry === current));
   };
 
-  window.show = (rows, links, listed) => {
-    if (!update) {
-      update = rows.map(control);
+  window.show = (rows, links, listed, listedContainers, colors) => {
+    const isNew = !update;
+    if (isNew) update = rows.map(control);
+    listContainers(listedContainers, colors);
+    if (isNew) {
       list = add(section('Web Apps'), 'div');
       links.forEach(([name, note], index) => {
         row(section('Privacy and More'), 'button', 'link', name, note).onclick = () => send('open', index);

@@ -20,7 +20,7 @@ pub enum Key {
 pub type Place = (u32, Option<Key>);
 
 /// Medium tones, which work on light and dark sidebars.
-const COLORS: [(&str, u32); 8] = [
+pub const COLORS: [(&str, u32); 8] = [
     ("Blue", 0xFF3B_82F6),
     ("Green", 0xFF22_A55E),
     ("Orange", 0xFFF9_7316),

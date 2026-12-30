@@ -206,8 +206,8 @@ pub fn tile_selected() {
 }
 
 /// Opens a page right after the active one.
-pub fn open_tile(url: &str) {
-    open_tab(url, false);
+pub fn open_tile(url: &str, container: Option<u32>) {
+    open_tab(url, container, false);
     let new = SHELL.with_borrow(|shell| {
         let place = shell.shown_ids().iter().position(|id| Some(*id) == shell.active)? + 1;
         Some((shell.tabs.last()?.id, place))

@@ -5,7 +5,7 @@
 //! script gets replaced, and then answers with the tab that the user is looking at.
 
 use crate::{
-    address,
+    address, containers,
     downloads::PageDownloads,
     handlers::{self, browser_closed, browser_opened},
     internal::{self, json, send},
@@ -34,6 +34,8 @@ pub struct Extension {
 pub struct Target {
     /// How many of our pages are older than this one, or nothing if extensions see it anyway.
     older: Option<usize>,
+    /// The same for newer ones, but only in a container.
+    newer: Option<usize>,
     url: String,
     browser: i32,
 }
@@ -46,7 +48,9 @@ thread_local! {
 
 impl Target {
     pub fn new(browser: &Browser, url: &str) -> Self {
-        Self { older: handlers::older_pages(browser), url: url.into(), browser: browser.identifier() }
+        let (older, newer) = handlers::pages_around(browser).unzip();
+        let newer = newer.filter(|_| containers::of(browser).is_some());
+        Self { older, newer, url: url.into(), browser: browser.identifier() }
     }
 
     /// Finds the tab's id, which CEF doesn't tell. Both kinds of ids count up, so the tab has the same place in both.
@@ -55,6 +59,25 @@ impl Target {
         let Some(older) = self.older else { return "null".into() };
         if let Some(id) = TAB_IDS.with_borrow(|ids| ids.get(&self.browser).copied()) {
             return id.to_string();
+        }
+        if let Some(newer) = self.newer {
+            // Chromium's own page, whose id comes before all others, isn't in the container. But the popup is, and its id
+            // comes after them.
+            return format!(
+                "(await (async (newer, address) => {{
+                    const last = (await chrome.tabs.getCurrent()).id;
+                    for (let end = last; end > last - 10000; end -= 500) {{
+                        const ids = Array.from({{length: 500}}, (_, index) => end - 1 - index);
+                        const answers = await Promise.allSettled(ids.map(id => chrome.tabs.get(id)));
+                        const tabs = answers.map(({{value}}) => value).filter(tab => tab?.windowId === -1);
+                        const tab = tabs[newer];
+                        if (tab) return !tab.url || [tab.url, tab.pendingUrl].includes(address) ? tab.id : null;
+                        newer -= tabs.length;
+                    }}
+                    return null;
+                }})({newer}, {:?}))",
+                self.url
+            );
         }
         format!(
             "(await (async (older, address) => {{
@@ -155,14 +178,14 @@ const LOOK: i32 = 1;
 const PREPARE: i32 = 2;
 
 /// Creates the page for a popup. It first looks around in the extension, and shows up once it knows what to show.
-pub fn create_popup(id: &str, target: Target) -> Option<BrowserView> {
+pub fn create_popup(id: &str, target: Target, container: Option<u32>) -> Option<BrowserView> {
     NEXT.set(Some((id.into(), target)));
     browser_view_create(
         Some(&mut PopupClient::new()),
         Some(&page(id, "manifest.json").as_str().into()),
         Some(&BrowserSettings::default()),
         None,
-        None,
+        container.and_then(containers::context).as_mut(),
         Some(&mut PopupView::new()),
     )
 }
@@ -546,7 +569,10 @@ mod tests {
 
     #[test]
     fn addresses_stay_inside_the_script() {
-        let target = Target { older: Some(2), url: "https://a.example/\"));alert(1);((\"".into(), browser: 1 };
+        let url = "https://a.example/\"));alert(1);((\"".into();
+        let target = Target { older: Some(2), newer: None, url, browser: 1 };
+        let contained = Target { newer: Some(3), ..target.clone() };
+        assert!(contained.find_script().ends_with(r#"})(3, "https://a.example/\"));alert(1);((\""))"#));
         assert!(target.find_script().ends_with(r#"})(2, "https://a.example/\"));alert(1);((\""))"#));
         assert_eq!(Target::default().find_script(), "null");
         TAB_IDS.with_borrow_mut(|ids| ids.insert(1, 73));

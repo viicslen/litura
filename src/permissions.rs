@@ -35,7 +35,8 @@ const PROMPTS: [(prompt, &str); 14] = [
 
 #[derive(Clone)]
 enum Callback {
-    Media(MediaAccessCallback, u32),
+    /// With the profile that remembers the answer.
+    Media(MediaAccessCallback, u32, Option<RequestContext>),
     Prompt(PermissionPromptCallback, u64),
     Save(Offer),
 }
@@ -82,9 +83,9 @@ impl Request {
     /// Without an answer, the page may ask again.
     pub fn answer(&self, allow: Option<bool>) {
         match &self.callback {
-            Callback::Media(callback, wanted) => {
-                if let Some(allow) = allow {
-                    remember(&self.origin, *wanted, allow);
+            Callback::Media(callback, wanted, context) => {
+                if let (Some(allow), Some(context)) = (allow, context) {
+                    remember(context, &self.origin, *wanted, allow);
                 }
                 if allow == Some(true) { callback.cont(*wanted) } else { callback.cancel() }
             }
@@ -103,8 +104,7 @@ fn devices(wanted: u32) -> impl Iterator<Item = ContentSettingTypes> {
 }
 
 /// CEF remembers every answer except these.
-fn remember(origin: &str, wanted: u32, allow: bool) {
-    let Some(context) = request_context_get_global_context() else { return };
+fn remember(context: &RequestContext, origin: &str, wanted: u32, allow: bool) {
     let origin = CefString::from(origin);
     let value = if allow { ContentSettingValues::ALLOW } else { ContentSettingValues::BLOCK };
     for device in devices(wanted) {
@@ -112,12 +112,15 @@ fn remember(origin: &str, wanted: u32, allow: bool) {
     }
 }
 
-fn remembered(origin: &str, wanted: u32) -> Option<bool> {
+fn context(browser: &Browser) -> Option<RequestContext> {
+    browser.host()?.request_context()
+}
+
+fn remembered(context: &RequestContext, origin: &str, wanted: u32) -> Option<bool> {
     // Sharing the screen needs a new answer each time.
     if wanted & !(MICROPHONE | CAMERA) != 0 {
         return None;
     }
-    let context = request_context_get_global_context()?;
     let origin = CefString::from(origin);
     let answers: Vec<_> =
         devices(wanted).map(|device| context.content_setting(Some(&origin), Some(&origin), device)).collect();
@@ -128,8 +131,8 @@ fn remembered(origin: &str, wanted: u32) -> Option<bool> {
 }
 
 /// Whether the site of this address is allowed each of `PERMISSIONS`, or nothing where the default applies.
-pub fn of_site(url: &str) -> [Option<bool>; PERMISSIONS.len()] {
-    let context = request_context_get_global_context();
+pub fn of_site(browser: Option<&Browser>, url: &str) -> [Option<bool>; PERMISSIONS.len()] {
+    let context = browser.and_then(context);
     let site = CefString::from(url);
     PERMISSIONS.map(|(.., kind)| {
         let context = context.as_ref()?;
@@ -146,8 +149,8 @@ pub fn of_site(url: &str) -> [Option<bool>; PERMISSIONS.len()] {
 }
 
 /// Goes back to the default. The index is that in `PERMISSIONS`.
-pub fn reset(url: &str, index: usize) {
-    let Some(context) = request_context_get_global_context() else { return };
+pub fn reset(browser: &Browser, url: &str, index: usize) {
+    let Some(context) = context(browser) else { return };
     let site = CefString::from(url);
     context.set_content_setting(Some(&site), Some(&site), PERMISSIONS[index].3, ContentSettingValues::DEFAULT);
 }
@@ -190,12 +193,13 @@ wrap_permission_handler! {
         ) -> i32 {
             let Some(callback) = callback else { return 0 };
             let origin = requesting_origin.map(CefString::to_string).unwrap_or_default();
-            match remembered(&origin, requested_permissions) {
+            let context = browser.as_deref().and_then(context);
+            match context.as_ref().and_then(|context| remembered(context, &origin, requested_permissions)) {
                 Some(true) => callback.cont(requested_permissions),
                 Some(false) => callback.cancel(),
                 None => {
                     let wish = media_wish(requested_permissions);
-                    let callback = Callback::Media(callback.clone(), requested_permissions);
+                    let callback = Callback::Media(callback.clone(), requested_permissions, context);
                     return ask(browser, requesting_origin, wish, callback);
                 }
             }

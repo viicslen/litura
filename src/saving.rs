@@ -5,6 +5,7 @@
 //! which the page can't see. What it tells is checked here, because a page could have taken over its process.
 
 use crate::{
+    containers,
     internal::{self, json, send},
     permissions::Request,
     private, settings, shell,
@@ -93,7 +94,8 @@ fn has_valid_certificate(browser: &Browser) -> bool {
 
 /// The site in this tab as the browser knows it, if the user may get an offer for it.
 fn site(browser: &Browser) -> Option<String> {
-    if private::is_on() || !settings::current().save_passwords {
+    // Chromium saves for the main profile here, and would never fill it in inside a container.
+    if private::is_on() || !settings::current().save_passwords || containers::of(browser).is_some() {
         return None;
     }
     let origin = origin(&CefString::from(&browser.main_frame()?.url()).to_string())?;

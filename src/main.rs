@@ -1,6 +1,7 @@
 mod address;
 mod apps;
 mod bookmarks;
+mod containers;
 mod downloads;
 mod extensions;
 mod handlers;
@@ -109,6 +110,7 @@ wrap_browser_process_handler! {
             settings::load(&self.data_dir.join("settings"));
             handlers::apply_appearance();
             pages::serve();
+            containers::load(&self.data_dir);
             shell::open_window(self.data_dir.clone(), urls);
         }
     }
@@ -135,6 +137,7 @@ fn main() {
     } else {
         data_dir
     };
+    let folder = data_dir.clone();
     let path = |path: PathBuf| CefString::from(path.to_str().expect("the data directory is not valid UTF-8"));
     let settings = Settings {
         root_cache_path: path(data_dir.clone()),
@@ -153,7 +156,10 @@ fn main() {
         return;
     }
     assert_eq!(started, 1, "CEF failed to start");
+    // Only now is it certain that no other process uses the folder.
+    containers::clean_up(&folder);
     run_message_loop();
     shutdown();
+    containers::clean_up(&folder);
     private::end();
 }

@@ -35,9 +35,12 @@ mod find;
 mod groups;
 mod lift;
 mod question;
+mod rail;
 mod site;
 mod tab_list;
 mod tiles;
+mod top_bar;
+mod web_panel;
 
 pub use find::found as matches_found;
 use find::{FindCard, Search};
@@ -48,6 +51,7 @@ use site::SiteCard;
 use tab_list::TabList;
 use tiles::{Tile, TileViews};
 pub use tiles::{can_tile, open_tile, page_focused, tab_beside};
+use web_panel::WebPanel;
 
 pub const BLANK: &str = "about:blank";
 pub const ERROR_PAGE: &str = "data:text/html;charset=utf-8,";
@@ -91,7 +95,7 @@ const DOWNLOADS_MS: i64 = 4000;
 /// Long enough for most drags to end.
 const SAVE_MS: i64 = 1000;
 const FOCUS_MS: i64 = 100;
-/// How long a pinned extension, a web app or an edge between tiles may be on its way to another place.
+/// How long an edge between tiles may be on its way to another place.
 const DRAG: Duration = Duration::from_secs(5);
 const CLOSED_TABS: usize = 25;
 /// Gives an extension time to react to a page, and asks only once about several changes in a row.
@@ -115,9 +119,7 @@ const VK_TAB: i32 = 0x09;
 const VK_RETURN: i32 = 0x0D;
 const VK_ESCAPE: i32 = 0x1B;
 const VK_LEFT: i32 = 0x25;
-const VK_UP: i32 = 0x26;
 const VK_RIGHT: i32 = 0x27;
-const VK_DOWN: i32 = 0x28;
 const VK_PAGE_UP: i32 = 0x21;
 const VK_PAGE_DOWN: i32 = 0x22;
 const VK_NUMPAD0: i32 = 0x60;
@@ -154,11 +156,6 @@ enum Item {
     Tile(usize),
     /// Below the stacked tile with this place.
     TileEdge(usize),
-    /// The place among those that show in the top bar.
-    Pin(usize),
-    AfterPins,
-    App(u32),
-    AfterApps,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -186,7 +183,7 @@ enum Action {
     TileTab(u32),
     GroupTab(u32),
     ReloadTab(u32),
-    ReloadTabList,
+    ReloadPanel(pages::Page),
     TurnTiles,
     CloseTab(u32),
     DropTab(u32),
@@ -197,14 +194,13 @@ enum Action {
     Forward,
     Reload,
     EditAddress,
-    SelectAddress,
+    AddressFocused,
     ToggleApp(u32),
     AddApp,
     ReloadApp,
     OpenAppMenu,
-    OpenAppInTab,
+    OpenAppInTab(u32),
     CloseApp,
-    RemoveOpenApp,
     RemoveApp(u32),
     MoveApp {
         id: u32,
@@ -216,7 +212,6 @@ enum Action {
     ResizeTile(usize),
     SaveLayout,
     ToggleRail,
-    AddressEdited,
     FetchSearches,
     OpenSuggestion(usize),
     ToggleHistory,
@@ -227,6 +222,8 @@ enum Action {
     OpenExtension(usize),
     OpenPinnedExtension(usize),
     PinExtension(usize),
+    /// Counts only those that show in the top bar.
+    UnpinExtension(usize),
     ToggleSite,
     CheckSite,
     ResetPermission(usize),
@@ -633,8 +630,6 @@ struct WebApp {
     id: u32,
     app: App,
     icon: Option<Icon>,
-    button: LabelButton,
-    pill: Rc<Pill>,
     page: Option<Page>,
 }
 
@@ -744,20 +739,13 @@ struct Ui {
     tab_list: TabList,
     /// Notices the pointer below the list, which can't cover the round corner of the floating sidebar.
     sidebar_space: LabelButton,
-    back: LabelButton,
-    forward: LabelButton,
-    address: Textfield,
-    address_pill: Rc<Pill>,
-    insecure: LabelButton,
-    zoom: LabelButton,
-    zoom_pill: Rc<Pill>,
+    top_bar: WebPanel,
+    /// Leaves a gap around it.
     toolbar: Panel,
     /// Floats over the page and holds the top bar while it hides by itself. The slot then keeps a gap above the page.
     bar_host: Panel,
     bar_card: Card,
     bar_slot: Panel,
-    /// The buttons on both sides of the address.
-    bar_buttons: [Panel; 2],
     /// Notices the pointer at the top while the bar is hidden.
     bar_edge: (LabelButton, OverlayController),
     /// Beside the page, from the left: the closed sidebar's place, and everything that isn't the sidebar or panel.
@@ -766,11 +754,6 @@ struct Ui {
     panel_header: Panel,
     question: QuestionCard,
     find: FindCard,
-    star: LabelButton,
-    star_pill: Rc<Pill>,
-    /// Shows whether the site is secure until it's pointed at.
-    site_button: LabelButton,
-    site_pill: Rc<Pill>,
     site: SiteCard,
     /// Holds the tiles of all tabs, side by side.
     pages: Panel,
@@ -785,8 +768,6 @@ struct Ui {
     /// and then another one lies around the sidebar.
     tabs_edge: (LabelButton, OverlayController),
     beside_tabs: (LabelButton, OverlayController),
-    turn_tiles: LabelButton,
-    turn_tiles_pill: Rc<Pill>,
     panel: Panel,
     panel_shape: Rc<Shape>,
     panel_overlay: OverlayController,
@@ -799,41 +780,48 @@ struct Ui {
     panel_corners: Corners,
     cover: OverlayController,
     rail: Panel,
+    rail_page: WebPanel,
     /// Floats over the page and holds the rail while that hides by itself.
     rail_host: Panel,
     rail_card: Card,
     /// Notices the pointer at the right while the rail is hidden.
     rail_edge: (LabelButton, OverlayController),
-    /// Take the rail's place while it's hidden: the usual gap beside the page, and room for the button above it.
-    rail_gaps: [Panel; 2],
+    /// Takes the rail's place while it's hidden.
+    rail_gap: Panel,
     toggle_rail: LabelButton,
     toggle_rail_pill: Rc<Pill>,
     toggle_rail_overlay: OverlayController,
     suggestion_rows: Vec<SuggestionRow>,
     suggestion_card: Card,
-    downloads_pill: Rc<Pill>,
     download_rows: Vec<DownloadRow>,
     all_downloads: LabelButton,
     download_card: Card,
-    extensions_pill: Rc<Pill>,
     extension_rows: Vec<ExtensionRow>,
     all_extensions: LabelButton,
     extension_list: Panel,
     extension_card: Card,
-    pinned_extensions: Vec<(LabelButton, Rc<Pill>)>,
     popup_pages: Panel,
     popup_card: Card,
     /// The one page that can show what `address::needs_chrome`. It stays when its tab closes.
     chrome: BrowserView,
     chrome_tile: Tile,
-    settings_pill: Rc<Pill>,
     request_site: LabelButton,
     request_wish: LabelButton,
     request_answers: [LabelButton; 2],
     request_card: Card,
-    add_app: LabelButton,
     glyphs: Vec<(LabelButton, Glyph)>,
     pills: Vec<Rc<Pill>>,
+}
+
+impl Ui {
+    fn web_panel(&self, page: pages::Page) -> Option<&WebPanel> {
+        match page {
+            pages::Page::Tabs => Some(&self.tab_list.page),
+            pages::Page::TopBar => Some(&self.top_bar),
+            pages::Page::Rail => Some(&self.rail_page),
+            _ => None,
+        }
+    }
 }
 
 /// What sits beside the page. Anything else floats over it.
@@ -949,7 +937,7 @@ struct Shell {
     pressed: Option<Item>,
     /// The tabs that the user drags in the list.
     lift: Option<Lift>,
-    /// The pinned extension, web app or edge that the pointer left while the button was down, and since when.
+    /// The edge that the pointer left while the button was down, and since when.
     dragged: Option<(Item, Instant)>,
     /// When the last frame was drawn, or nothing while everything stands still.
     last_frame: Option<Instant>,
@@ -963,6 +951,10 @@ struct Shell {
     window_closing: bool,
     /// What the tab list last got.
     sent_list: tab_list::Sent,
+    top_bar: top_bar::TopBar,
+    rail: rail::Rail,
+    /// The top bar or the rail, while something in it is pressed or has its menu open.
+    held: Option<pages::Page>,
     list_hovered: bool,
     /// Where the header of the edited group is in the tab list, once the list has said so.
     edited_y: Option<i32>,
@@ -1039,14 +1031,13 @@ impl Shell {
 
     /// Whether the top bar is in use, wherever the pointer is.
     fn holds_bar(&self, ui: &Ui) -> bool {
-        let drags_pin = matches!(self.pressed.or(self.dragged_item()), Some(Item::Pin(_)));
-        drags_pin
+        self.held == Some(pages::Page::TopBar)
             || self.prompt.is_some()
             || self.show_downloads
             || self.show_extensions
             || self.show_site
             || self.popup.is_some()
-            || uses_address(ui)
+            || uses_address(self, ui)
     }
 
     fn suggestions(&self) -> Vec<Suggestion> {
@@ -1142,8 +1133,7 @@ impl Shell {
     }
 
     fn pills(&self) -> Vec<Rc<Pill>> {
-        let apps = self.apps.iter().map(|app| &app.pill);
-        self.ui.iter().flat_map(|ui| &ui.pills).chain(apps).cloned().collect()
+        self.ui.iter().flat_map(|ui| &ui.pills).cloned().collect()
     }
 
     fn pages_mut(&mut self) -> impl Iterator<Item = &mut Page> {
@@ -1596,7 +1586,7 @@ fn reopen_tab() {
 }
 
 /// CEF tells nothing about a pointer that moves with its button down. But the button that was pressed says when the
-/// pointer leaves it, and the one where it's released is the next to notice it. The tab list reports its own drags.
+/// pointer leaves it, and the one where it's released is the next to notice it. The web pages of the interface report their own.
 fn touched(item: Item, state: ButtonState) {
     let dropped = update(|shell| match state {
         ButtonState::PRESSED => {
@@ -1659,7 +1649,7 @@ fn select_tab(id: u32) {
         return;
     };
     if tab.page.url == BLANK {
-        ui.address.request_focus();
+        top_bar::focus_address(&ui);
     } else {
         tab.page.view.request_focus();
     }
@@ -2064,6 +2054,9 @@ fn arrange(ui: &Ui, bare: bool) {
     }
     ui.bar_slot.set_visible((hides && !bare) as _);
     let hides_rail = settings::current().hide_rail;
+    // The page can't be transparent, so it stays inside the outline while the rail floats.
+    let (left, bottom) = if hides_rail { (1, CARD_RADIUS) } else { (0, 0) };
+    ui.rail.set_insets(Some(&Insets { top: GAP - 2 + ROW_HEIGHT, left, bottom, right: 0 }));
     if hides_rail != (ui.rail_host.child_view_count() > 0) {
         let (window, mut rail) = (Panel::from(&ui.window), View::from(&ui.rail));
         if hides_rail {
@@ -2111,8 +2104,7 @@ pub fn page_url(browser: &Browser, url: String) {
         return;
     }
     render_soon();
-    let editing = SHELL
-        .with_borrow(|shell| shell.prompt.is_some() || shell.ui.as_ref().is_some_and(|ui| ui.address.has_focus() != 0));
+    let editing = snapshot().is_some_and(|(shell, ui)| shell.prompt.is_some() || top_bar::is_edited(&shell, &ui));
     if !editing {
         show_address();
     }
@@ -2235,10 +2227,10 @@ fn focus_page() {
     match app.or(shell.active_tab().map(|tab| &tab.page)) {
         Some(page) if page.url != BLANK || shell.bare => {
             // Without a change of focus, a page that lost it to a floating card wouldn't notice.
-            ui.address.request_focus();
+            ui.new_tab.request_focus();
             page.view.request_focus();
         }
-        _ => ui.address.request_focus(),
+        _ => top_bar::focus_address(&ui),
     }
 }
 
@@ -2251,16 +2243,11 @@ fn free_focus(ui: &Ui, page: &Page) {
     }
 }
 
-fn add_app_button(app: App) {
-    let Some((shell, ui)) = snapshot() else {
-        return;
-    };
+fn list_app(app: App) {
+    let Some((shell, _)) = snapshot() else { return };
     let id = update(Shell::next_id);
     let icon = fs::read(shell.icon_file(&app.url)).ok().and_then(|png| Icon::new(&png));
-    let button = button_with_name(&app.name, Action::ToggleApp(id));
-    let pill = bar_pill(&button);
-    ui.rail.add_child_view_at(Some(&mut View::from(&pill.view)), shell.apps.len() as i32);
-    update(|shell| shell.apps.push(WebApp { id, app, icon, button, pill, page: None }));
+    update(|shell| shell.apps.push(WebApp { id, app, icon, page: None }));
 }
 
 /// Adds the page in the active tab to the rail.
@@ -2278,52 +2265,29 @@ fn add_app() {
     if let Some(icon) = &page.icon {
         shell.save_icon(&page.url, &icon.png);
     }
-    add_app_button(App { url: page.url.clone(), name: page.name().into() });
+    list_app(App { url: page.url.clone(), name: page.name().into() });
     SHELL.with_borrow(Shell::save_apps);
     render();
 }
 
 fn open_app_menu() {
-    let Some((_, ui)) = snapshot() else { return };
-    let entries = [("Open in New Tab", Action::OpenAppInTab, true), ("Remove App", Action::RemoveOpenApp, true)];
-    let Some(mut menu) = tab_list::menu(&entries, None) else { return };
+    let Some((shell, ui)) = snapshot() else { return };
     let button = ui.app_menu.bounds_in_screen();
     let below = Point { x: button.x + button.width, y: button.y + button.height };
-    ui.window.show_menu(Some(&mut menu), Some(&below), MenuAnchorPosition::TOPRIGHT);
+    shell.open_app.into_iter().for_each(|id| rail::open_menu(&ui, id, &below));
 }
 
 fn remove_app(id: u32) {
-    let Some((shell, ui)) = snapshot() else {
-        return;
-    };
-    let Some(app) = shell.apps.iter().find(|app| app.id == id) else {
-        return;
-    };
-    drop_app(app.id);
-    update(|shell| shell.apps.retain(|other| other.id != app.id));
-    ui.rail.remove_child_view(Some(&mut View::from(&app.pill.view)));
+    drop_app(id);
+    update(|shell| shell.apps.retain(|app| app.id != id));
     SHELL.with_borrow(Shell::save_apps);
     render();
 }
 
 fn move_app(id: u32, to: usize) {
     update(|shell| shell.move_app(id, to));
-    let Some((shell, ui)) = snapshot() else { return };
-    for (index, app) in shell.apps.iter().enumerate() {
-        ui.rail.reorder_child_view(Some(&mut View::from(&app.pill.view)), index as i32);
-    }
-    shell.save_apps();
+    SHELL.with_borrow(Shell::save_apps);
     render();
-}
-
-/// Moves the app whose button has the focus, if one has it.
-fn step_app(step: isize) -> bool {
-    let Some((shell, _)) = snapshot() else { return false };
-    let Some(from) = shell.apps.iter().position(|app| app.button.has_focus() != 0) else { return false };
-    if let Some(to) = from.checked_add_signed(step).filter(|to| *to < shell.apps.len()) {
-        move_app(shell.apps[from].id, to);
-    }
-    true
 }
 
 /// A page hidden in an overlay still catches clicks where it last showed. So the panel first closes around it, except for
@@ -2394,23 +2358,17 @@ fn show_address() {
         shell.typed.clear();
     });
     // Shows the start of a long address, not its end.
-    set_address(url, 0);
+    set_address(url, false);
 }
 
-fn set_address(text: &str, cursor: usize) {
+fn set_address(text: &str, at_end: bool) {
     let Some((_, ui)) = snapshot() else { return };
     update(|shell| shell.address_text = text.into());
-    ui.address.set_text(Some(&CefString::from(text)));
-    ui.address.select_range(Some(&Range { from: cursor as u32, to: cursor as u32 }));
+    top_bar::write_address(&ui, text, at_end);
 }
 
-fn address_edited() {
-    let Some((shell, ui)) = snapshot() else { return };
-    let text = CefString::from(&ui.address.text()).to_string();
-    // Moving the cursor counts as an edit too.
-    if text == shell.address_text {
-        return;
-    }
+fn address_edited(text: String) {
+    let Some((shell, _)) = snapshot() else { return };
     let file = shell.data_dir.join("Default/History");
     let visited = if shell.history { suggestions::recent(&file, &text) } else { suggestions::visited(&file, &text) };
     let start = text.to_lowercase();
@@ -2464,7 +2422,7 @@ fn choose_suggestion(step: isize) {
     let chosen = (position.rem_euclid(suggestions.len() as isize + 1) as usize).checked_sub(1);
     let text = chosen.map_or(&shell.typed, |chosen| &suggestions[chosen].text);
     update(|shell| shell.chosen = chosen);
-    set_address(text, text.encode_utf16().count());
+    set_address(text, true);
     render();
 }
 
@@ -2476,14 +2434,12 @@ fn open_suggestion(index: usize) {
     }
 }
 
-fn address_entered() {
-    let Some((shell, ui)) = snapshot() else { return };
-    // After fast typing, the last letters may not have arrived in the state yet.
-    let text = CefString::from(&ui.address.text()).to_string();
+fn address_entered(text: &str) {
+    let Some((shell, _)) = snapshot() else { return };
     match shell.chosen.filter(|_| text == shell.address_text) {
         Some(chosen) => open_suggestion(chosen),
         None => {
-            if let Some(url) = address::to_url(&text) {
+            if let Some(url) = address::to_url(text) {
                 open_url(url);
             }
         }
@@ -2508,20 +2464,19 @@ fn edit_address() {
     if shell.hides_bar() && floats {
         open_prompt(Prompt::OpenTab);
     }
-    ui.address.request_focus();
-    ui.address.select_all(0);
+    top_bar::focus_address(&ui);
 }
 
 fn open_prompt(prompt: Prompt) {
     let Some((_, ui)) = snapshot() else { return };
     show_address();
     if prompt == Prompt::NewTab {
-        set_address("", 0);
+        set_address("", false);
     }
     // It opens at another place, so it can't go on from where the top bar is.
     update(|shell| (shell.prompt, shell.bar_open) = (Some(prompt), Motion::default()));
     // Before the render, which closes it without the focus.
-    ui.address.request_focus();
+    top_bar::focus_address(&ui);
     render();
 }
 
@@ -2543,16 +2498,16 @@ fn leave_prompt() {
 
 /// Closes the suggestions first, and then drops what was typed.
 fn address_escaped() {
-    let Some((shell, _)) = snapshot() else { return };
+    let Some((shell, ui)) = snapshot() else { return };
     if shell.prompt.is_some() {
         leave_prompt();
     } else if shell.suggestions().is_empty() || shell.history {
         show_address();
-        later(Action::SelectAddress, 0);
+        top_bar::select_address(&ui);
         render();
     } else {
         update(Shell::close_suggestions);
-        set_address(&shell.typed, shell.typed.encode_utf16().count());
+        set_address(&shell.typed, true);
         render();
     }
 }
@@ -2566,13 +2521,13 @@ fn toggle_history() {
         focus_page();
         return;
     }
-    set_address("", 0);
+    set_address("", false);
     let visited = suggestions::recent(&shell.data_dir.join("Default/History"), "");
     update(|shell| {
         shell.history = true;
         shell.show_visited(visited);
     });
-    ui.address.request_focus();
+    top_bar::focus_address(&ui);
     render();
 }
 
@@ -2626,9 +2581,9 @@ fn check_pinned_extensions() {
     });
 }
 
-fn pin_extension(index: usize) {
+fn pin_extension(extension: Option<Extension>) {
+    let Some(extension) = extension else { return };
     update(|shell| {
-        let Some(extension) = shell.extensions.get(index).cloned() else { return };
         let pinned = shell.pinned_extensions.len();
         shell.pinned_extensions.retain(|other| other.id != extension.id);
         if shell.pinned_extensions.len() == pinned {
@@ -2683,18 +2638,6 @@ fn ask_pinned_badges() {
     } else {
         ask_badges(&shell, shell.shown_pins());
     }
-}
-
-/// Moves the pinned extension that has the focus, if one has it.
-fn step_pin(step: isize) -> bool {
-    let Some((shell, ui)) = snapshot() else { return false };
-    let Some(from) = ui.pinned_extensions.iter().position(|(button, _)| button.has_focus() != 0) else { return false };
-    if let Some(to) = from.checked_add_signed(step).filter(|to| *to < shell.shown_pins().count()) {
-        update(|shell| shell.move_pin(from, to));
-        render();
-        ui.pinned_extensions[to].0.request_focus();
-    }
-    true
 }
 
 /// The list closes once the focus leaves it. A focused button would get an outline, so the list itself has it at first.
@@ -2925,8 +2868,8 @@ pub fn run_command(browser: &Browser, command: Command) {
         }
         Command::RemoveApp(id) => Some(Action::RemoveApp(id)),
         Command::MoveApp { id, to } => Some(Action::MoveApp { id, to }),
-        Command::Tabs(command) => {
-            tab_list::run(browser, &command);
+        Command::Interface(page, command) => {
+            web_panel::run(browser, page, &command);
             None
         }
         Command::AddContainer(name) => {
@@ -3211,8 +3154,8 @@ fn check_edges() {
     };
     let (hides_bar, hides_rail) = (shell.hides_bar(), shell.hides_rail());
     let bar = hides_bar && (shell.holds_bar(&ui) || is_pointed_at(&ui.bar_edge.0, &ui.bar_card, shell.bar_open));
-    let drags_app = matches!(shell.pressed.or(shell.dragged_item()), Some(Item::App(_)));
-    let rail = hides_rail && (drags_app || is_pointed_at(&ui.rail_edge.0, &ui.rail_card, shell.rail_slide));
+    let holds_rail = shell.held == Some(pages::Page::Rail);
+    let rail = hides_rail && (holds_rail || is_pointed_at(&ui.rail_edge.0, &ui.rail_card, shell.rail_slide));
     let changed = update(|shell| {
         let set = |motion: &mut Motion, open: bool| {
             let target = open as u8 as f32;
@@ -3281,25 +3224,13 @@ fn run(action: Action) {
     match action {
         Action::ReopenTab => reopen_tab(),
         Action::PrivateWindow => private::open_window(),
-        Action::Move(step) if step_pin(step) || step_app(step) => {}
+        Action::Move(step) if top_bar::step_pin(step) || rail::step(step) => {}
         Action::Move(step) => groups::move_active(step),
-        Action::DropOn { item, target } => match (item, target) {
-            (item, Item::Tile(place)) => tiles::drop_on(item, place),
-            (Item::Pin(from), Item::Pin(to)) => {
-                update(|shell| shell.move_pin(from, to));
-                render();
+        Action::DropOn { item, target } => {
+            if let Item::Tile(place) = target {
+                tiles::drop_on(item, place);
             }
-            (Item::Pin(from), Item::AfterPins) => {
-                update(|shell| shell.move_pin(from, usize::MAX));
-                render();
-            }
-            (Item::App(id), Item::App(target)) => {
-                let to = SHELL.with_borrow(|shell| shell.apps.iter().position(|app| app.id == target));
-                to.into_iter().for_each(|to| move_app(id, to));
-            }
-            (Item::App(id), Item::AfterApps) => move_app(id, usize::MAX),
-            _ => {}
-        },
+        }
         Action::ToggleMute(id) => toggle_mute(id),
         Action::MuteActiveTab => {
             if let Some(id) = SHELL.with_borrow(|shell| shell.active) {
@@ -3313,9 +3244,9 @@ fn run(action: Action) {
             let page = |shell: &Shell| shell.tabs.iter().find(|tab| tab.id == id).map(|tab| tab.page.clone());
             SHELL.with_borrow(page).iter().for_each(Page::reload);
         }
-        Action::ReloadTabList => {
+        Action::ReloadPanel(page) => {
             if let Some((_, ui)) = snapshot() {
-                ui.tab_list.reload();
+                ui.web_panel(page).iter().for_each(|panel| panel.reload());
             }
         }
         Action::ToggleGroup(id) => groups::toggle(id),
@@ -3368,7 +3299,7 @@ fn run(action: Action) {
         Action::ShowTab(id) => select_tab(id),
         Action::OpenTabMenu => open_tab_menu(),
         Action::TabMenuClosed => {
-            update(|shell| shell.tab_menu_open = false);
+            update(|shell| (shell.tab_menu_open, shell.held) = (false, None));
             check_hover();
         }
         Action::CloseSelectedTabs => close_selected_tabs(),
@@ -3394,33 +3325,26 @@ fn run(action: Action) {
         Action::Forward => browser().iter().for_each(|browser| browser.go_forward()),
         Action::Reload => page(false).iter().for_each(Page::reload),
         Action::EditAddress => edit_address(),
-        Action::SelectAddress => {
-            // Keys that came in since the focus did are already in the field, and the next one would replace them.
-            if let Some((shell, ui)) = snapshot()
-                && CefString::from(&ui.address.text()).to_string() == shell.address_text
-            {
-                ui.address.select_all(0);
-            }
-        }
+        Action::AddressFocused => top_bar::address_focused(),
         Action::ToggleApp(id) => toggle_app(id),
         Action::AddApp => add_app(),
         Action::ReloadApp => page(true).iter().for_each(Page::reload),
         Action::OpenAppMenu => open_app_menu(),
-        Action::OpenAppInTab => page(true).iter().for_each(|page| open_tab(&page.url, None, true)),
+        Action::OpenAppInTab(id) => {
+            let url = SHELL.with_borrow(|shell| {
+                let app = shell.apps.iter().find(|app| app.id == id)?;
+                Some(app.page.as_ref().map_or(&app.app.url, |page| &page.url).clone())
+            });
+            url.iter().for_each(|url| open_tab(url, None, true));
+        }
         Action::CloseApp => {
             if let Some(id) = SHELL.with_borrow(|shell| shell.open_app) {
                 toggle_app(id);
             }
         }
-        Action::RemoveOpenApp => {
-            if let Some(id) = SHELL.with_borrow(|shell| shell.open_app) {
-                remove_app(id);
-            }
-        }
         Action::RemoveApp(id) => remove_app(id),
         Action::MoveApp { id, to } => move_app(id, to),
         Action::ToggleRail => toggle_rail(),
-        Action::AddressEdited => address_edited(),
         Action::FetchSearches => fetch_searches(),
         Action::OpenSuggestion(index) => open_suggestion(index),
         Action::ToggleHistory => toggle_history(),
@@ -3437,7 +3361,10 @@ fn run(action: Action) {
             }
         }
         Action::OpenPinnedExtension(index) => open_pinned_extension(index),
-        Action::PinExtension(index) => pin_extension(index),
+        Action::PinExtension(index) => pin_extension(SHELL.with_borrow(|shell| shell.extensions.get(index).cloned())),
+        Action::UnpinExtension(index) => {
+            pin_extension(SHELL.with_borrow(|shell| shell.shown_pins().nth(index).cloned()));
+        }
         Action::ToggleSite => site::toggle(),
         Action::CheckSite => site::check(),
         Action::ResetPermission(index) => site::reset(index),
@@ -3460,8 +3387,7 @@ fn run(action: Action) {
         Action::OpenPage(page) => open_own_page(page),
         Action::SendHistory => send_history(),
         Action::TakeFocusBack => {
-            let ui = SHELL.with_borrow(|shell| shell.ui.clone());
-            let editing = ui.filter(|ui| ui.address.has_focus() != 0);
+            let editing = snapshot().filter(|(shell, ui)| top_bar::is_edited(shell, ui)).map(|(_, ui)| ui);
             let (listed, site, popup) = SHELL.with_borrow(|shell| {
                 (shell.show_extensions, shell.show_site, shell.popup.clone().filter(|_| shell.popup_open.target > 0.0))
             });
@@ -3471,11 +3397,7 @@ fn run(action: Action) {
                 None if site => site::focus(),
                 None => focus_page(),
             }
-            if let Some(ui) = editing {
-                // The field still counts as focused, so asking for the focus alone would do nothing.
-                ui.new_tab.request_focus();
-                ui.address.request_focus();
-            }
+            editing.iter().for_each(top_bar::refocus);
         }
         Action::Choose(choice) => {
             settings::choose(choice);
@@ -3677,15 +3599,15 @@ fn extension_image(png: &[u8]) -> Option<Image> {
 }
 
 /// Pressing a suggestion takes the focus before it opens the suggestion.
-fn uses_address(ui: &Ui) -> bool {
-    ui.address.has_focus() != 0 || ui.suggestion_rows.iter().any(|row| is_hovered(&row.title) || is_hovered(&row.url))
+fn uses_address(shell: &Shell, ui: &Ui) -> bool {
+    top_bar::is_edited(shell, ui) || ui.suggestion_rows.iter().any(|row| is_hovered(&row.title) || is_hovered(&row.url))
 }
 
 /// Brings every widget in line with the current state.
 fn render() {
     // What the user typed for a new tab stays while they look something up in another window.
-    let in_use =
-        snapshot().is_none_or(|(shell, ui)| uses_address(&ui) || shell.prompt.is_some() && ui.window.is_active() == 0);
+    let in_use = snapshot()
+        .is_none_or(|(shell, ui)| uses_address(&shell, &ui) || shell.prompt.is_some() && ui.window.is_active() == 0);
     if !in_use {
         close_prompt();
     }
@@ -3695,7 +3617,7 @@ fn render() {
     let abandoned = SHELL.with_borrow(|shell| (!in_use && shell.chosen.is_some()).then(|| shell.typed.clone()));
     if let Some(typed) = abandoned {
         // Otherwise the address of a page that isn't open would stay.
-        set_address(&typed, 0);
+        set_address(&typed, false);
     }
     update(|shell| {
         if !in_use {
@@ -3829,30 +3751,6 @@ fn render() {
 
     if let Some(tab) = shell.active_tab() {
         ui.window.set_title(Some(&CefString::from(tab.page.name())));
-        let browser = tab.page.view.browser();
-        ui.back.set_enabled(browser.as_ref().map_or(0, |browser| browser.can_go_back()));
-        ui.forward.set_enabled(browser.as_ref().map_or(0, |browser| browser.can_go_forward()));
-        ui.add_app.set_enabled(address::is_web(&tab.page.url) as _);
-        let is_secure = tab.page.is_secure();
-        ui.insecure.set_visible((is_secure == Some(false) && shell.prompt != Some(Prompt::NewTab)) as _);
-        let (status, name) = match is_secure {
-            Some(true) => (paint::LOCK, "Site Permissions, Secure"),
-            Some(false) => (paint::WARNING, "Site Permissions, Not Secure"),
-            None => (paint::SLIDERS, "Site Permissions"),
-        };
-        let at_rest = if shell.show_site { paint::SLIDERS } else { status };
-        for (state, glyph) in [
-            (ButtonState::NORMAL, at_rest),
-            (ButtonState::HOVERED, paint::SLIDERS),
-            (ButtonState::PRESSED, paint::SLIDERS),
-        ] {
-            ui.site_button.set_image(state, paint::glyph(glyph, theme.foreground).as_mut());
-        }
-        ui.site_button.set_accessible_name(Some(&name.into()));
-        // Chromium counts in steps of 20%.
-        let percent = tab.page.host().map_or(100, |host| (100.0 * 1.2f64.powf(host.zoom_level())).round() as i32);
-        set_label(&ui.zoom, &format!("{percent}%"));
-        ui.zoom_pill.view.set_visible((percent != 100) as _);
     }
     ui.question.render();
     ui.find.render(&shell);
@@ -3864,30 +3762,8 @@ fn render() {
             ui.window.remove_accelerator(ESCAPE);
         }
     }
-    ui.address_pill.choose(ui.address.has_focus() != 0);
     bookmarks::refresh(&shell.data_dir.join("Default"));
-    let url = shell.site_url();
-    let saved = url.is_some_and(bookmarks::has);
-    let star_name = CefString::from(if saved { "Remove Bookmark" } else { "Add Bookmark" });
-    let star = paint::glyph(
-        if saved { paint::STAR_FILLED } else { paint::STAR },
-        if saved { theme.accent } else { theme.foreground },
-    );
-    ui.star.set_image(ButtonState::NORMAL, star.clone().as_mut());
-    ui.star.set_accessible_name(Some(&star_name));
-    ui.star.set_tooltip_text(Some(&star_name));
-    let shows_site = url.is_some() && shell.prompt != Some(Prompt::NewTab);
-    ui.star_pill.view.set_visible(shows_site as _);
-    ui.site_pill.view.set_visible(shows_site as _);
-    ui.site_pill.choose(shell.show_site);
-    ui.address.set_insets(Some(&Insets { left: if shows_site { GAP } else { 14 }, right: 14, ..Default::default() }));
     ui.site.render(&shell, theme);
-    for buttons in &ui.bar_buttons {
-        buttons.set_visible(shell.prompt.is_none() as _);
-    }
-    let hint = if shell.history { "Search History" } else { "e.g. search.nixos.org" };
-    ui.address.set_placeholder_text(Some(&CefString::from(hint)));
-
     ui.pin_tabs_pill.choose(shell.pinned.tabs);
     ui.pin_panel_pill.choose(shell.pinned.panel);
     let pin_tabs_name = CefString::from(if shell.pinned.tabs { "Unpin Tabs" } else { "Pin Tabs" });
@@ -3915,21 +3791,15 @@ fn render() {
     }
     ui.panel_slot.set_visible(panel_takes_space as _);
     ui.rail.set_visible((rail_visible || rail_floats) as _);
-    let hides_rail = shell.hides_rail();
-    for (gap, used) in ui.rail_gaps.iter().zip([!hides_rail, !settings::current().raised || hides_rail]) {
-        gap.set_visible((used && !rail_visible && !shell.bare) as _);
-    }
+    let needs_gap = !settings::current().raised || shell.hides_rail();
+    ui.rail_gap.set_visible((needs_gap && !rail_visible && !shell.bare) as _);
     ui.panel_shape.view.set_visible(!shell.pinned.panel as _);
     let closed_app = |app: &&WebApp| shell.shown_app != Some(app.id) || !shell.panel_visible();
     shell.apps.iter().filter(closed_app).filter_map(|app| app.page.as_ref()).for_each(|page| hide_app(&ui, page));
     for app in &shell.apps {
         let shown = shell.shown_app == Some(app.id);
-        let mut icon = app.icon.as_ref().map(|icon| icon.image.clone());
-        app.button.set_image(ButtonState::NORMAL, icon.as_mut());
-        let initial = || app.app.name.chars().next().map(|first| first.to_uppercase().to_string());
-        set_label(&app.button, &app.icon.is_none().then(initial).flatten().unwrap_or_default());
-        app.pill.choose(shell.dragged_item() == Some(Item::App(app.id)) || shell.open_app == Some(app.id));
         if shown {
+            let mut icon = app.icon.as_ref().map(|icon| icon.image.clone());
             ui.panel_title.set_image(ButtonState::NORMAL, icon.as_mut());
             set_label(&ui.panel_title, &app.app.name);
         }
@@ -3965,8 +3835,6 @@ fn render() {
         row.url.set_enabled_text_colors(fade(theme.foreground, 0.7));
     }
 
-    ui.downloads_pill.view.set_visible(!shell.downloads.is_empty() as _);
-    ui.downloads_pill.choose(shell.show_downloads);
     let downloads = shell.listed_downloads();
     for (index, row) in ui.download_rows.iter().enumerate() {
         let download = downloads.get(index);
@@ -3982,30 +3850,11 @@ fn render() {
         row.remove.set_accessible_name(Some(&remove));
         row.remove.set_tooltip_text(Some(&remove));
     }
-    let popup_button = shell.popup_button();
-    let popup_open = shell.popup_open.target > 0.0;
-    ui.extensions_pill.choose(shell.show_extensions || popup_open && popup_button.is_none());
     let extension_icon = |png: &[u8]| extension_image(png).or_else(|| paint::glyph(paint::PUZZLE, theme.foreground));
     let badge = |id: &str| shell.badges.get(id).map(String::as_str).unwrap_or_default();
     let with_badge = |name: &str, badge: &str| {
         CefString::from(if badge.is_empty() { name.into() } else { format!("{name}, {badge}") }.as_str())
     };
-    let pins: Vec<&Extension> = shell.shown_pins().collect();
-    ui.extensions_pill.joined.set((!pins.is_empty(), false));
-    for (index, (button, pill)) in ui.pinned_extensions.iter().enumerate() {
-        let extension = pins.get(index);
-        pill.view.set_visible(extension.is_some() as _);
-        let dragged = shell.dragged_item() == Some(Item::Pin(index));
-        pill.choose(dragged || popup_open && popup_button == Some(index));
-        pill.joined.set((index > 0, true));
-        let Some(Extension { id, name, icon, .. }) = extension else { continue };
-        button.set_image(ButtonState::NORMAL, extension_icon(icon).as_mut());
-        set_label(button, &badge(id).chars().take(BADGE_LENGTH).collect::<String>());
-        button.set_enabled_text_colors(fade(theme.foreground, 0.7));
-        let name = with_badge(name, badge(id));
-        button.set_accessible_name(Some(&name));
-        button.set_tooltip_text(Some(&name));
-    }
     for (index, row) in ui.extension_rows.iter().enumerate() {
         let extension = shell.extensions.get(index);
         row.pill.view.set_visible(extension.is_some() as _);
@@ -4021,10 +3870,11 @@ fn render() {
         row.badge.set_enabled_text_colors(fade(theme.foreground, 0.7));
         row.name.set_accessible_name(Some(&with_badge(name, badge(id))));
     }
-    ui.settings_pill.choose(shell.active_tab().is_some_and(|tab| tab.page.is_own(pages::Page::Settings)));
     send_settings(&shell);
     ui.sidebar_space.set_visible(!shell.pinned.tabs as _);
     ui.tab_list.send(&shell, theme);
+    top_bar::send(&shell, &ui, theme);
+    rail::send(&shell, &ui, theme);
     if let Some((request, _)) = &shell.shown_request {
         set_label(&ui.request_site, &request.site);
         set_label(&ui.request_wish, &request.wish);
@@ -4189,30 +4039,28 @@ fn place(shell: &Shell, ui: &Ui) {
     let button = Rect { x, y: GAP - 2 - raise, width: button_width, height: ROW_HEIGHT };
     ui.toggle_rail_overlay.set_bounds(Some(&button));
 
-    let address = ui.address_pill.view.bounds_in_screen();
+    let (bar, places) = (ui.top_bar.bounds(), &shell.top_bar.places);
+    let bar = Rect { x: bar.x - window.x, y: bar.y - window.y, ..bar };
     for row in &ui.suggestion_rows {
         // Leaves room for the address beside a long title.
-        row.title.set_maximum_size(Some(&Size { width: address.width * 2 / 3, height: ROW_HEIGHT }));
+        row.title.set_maximum_size(Some(&Size { width: places.address_width * 2 / 3, height: ROW_HEIGHT }));
     }
-    let y = address.y - window.y + address.height + GAP / 2;
+    let y = bar.y + bar.height + GAP / 2;
     let height = shell.suggestions().len() as i32 * ROW_HEIGHT + GAP;
-    let list = Rect { x: address.x - window.x, y, width: address.width, height };
+    let list = Rect { x: bar.x + places.address, y, width: places.address_width, height };
     ui.suggestion_card.place(theme, list, shell.suggestions_open);
 
-    let button = ui.downloads_pill.view.bounds_in_screen();
-    let x = button.x - window.x + button.width - CARD_WIDTH;
+    let x = bar.x + places.downloads - CARD_WIDTH;
     let height = shell.downloads.len().min(DOWNLOADS) as i32 * DOWNLOAD_HEIGHT + ROW_HEIGHT + GAP;
     ui.download_card.place(theme, Rect { x, y, width: CARD_WIDTH, height }, shell.downloads_open);
 
-    let button = ui.extensions_pill.view.bounds_in_screen();
-    let right = button.x - window.x + button.width;
+    let right = bar.x + places.extensions;
     let height = (shell.extensions.len().min(EXTENSIONS) as i32 + 1) * ROW_HEIGHT + GAP;
     let list = Rect { x: right - CARD_WIDTH, y, width: CARD_WIDTH, height };
     ui.extension_card.place(theme, list, shell.extensions_open);
-    ui.site.place(theme, address.x - window.x, y, shell.site_open);
-    let button = shell.popup_button().and_then(|index| ui.pinned_extensions.get(index));
-    let button = button.map_or(&ui.extensions_pill, |(_, pill)| pill).view.bounds_in_screen();
-    let right = button.x - window.x + button.width;
+    ui.site.place(theme, bar.x + places.address, y, shell.site_open);
+    let button = shell.popup_button().and_then(|index| places.pins.get(index));
+    let right = bar.x + button.unwrap_or(&places.extensions);
     // A hidden top bar lies outside the window, and its buttons with it.
     let width = (shell.popup_size.width + 2 * GAP).min(right - GAP).max(1);
     let height = (shell.popup_size.height + 2 * GAP).min(window.height - y - GAP);
@@ -4417,73 +4265,10 @@ fn build(window: &Window) -> Ui {
     let none = Insets::default;
     let even = Insets { top: GAP, left: GAP, bottom: GAP, right: GAP };
 
-    let back = button_with_name("Back", Action::Back);
-    let forward = button_with_name("Forward", Action::Forward);
-    let reload = button_with_name("Reload", Action::Reload);
-    let [back_pill, forward_pill, reload_pill] = [&back, &forward, &reload].map(|button| Pill::around(button, (0, 0)));
-    let address = textfield_create(Some(&mut AddressBar::new())).expect("CEF could not create the address bar");
-    address.set_accessible_name(Some(&CefString::from("Address and Search")));
-    let insecure = card_label(Action::Nothing, Insets { left: GAP, right: 8, ..none() });
-    set_label(&insecure, "Not Secure");
-    insecure.set_tooltip_text(Some(&"Others could read or change what you send to this site.".into()));
-    let address_row = panel(None);
-    let star = button_with_name("Add Bookmark", Action::ToggleBookmark);
-    let star_pill = Pill::around(&star, (4, 4));
-    let site_button = button_with_name("Site Permissions", Action::ToggleSite);
-    let site_pill = Pill::around(&site_button, (4, 4));
-    let parts = [
-        (View::from(&site_pill.view), 0),
-        (View::from(&insecure), 0),
-        (View::from(&address), 1),
-        (View::from(&star_pill.view), 0),
-    ];
-    stack(&address_row, true, none(), 0, &parts);
-    let address_pill = Rc::new(Pill {
-        is_field: true,
-        ..Pill::new(panel(None), View::from(&address_row), &[], (0, 0), BUTTON_SIZE / 2)
-    });
-    let zoom = button("", "Reset Zoom", Action::Zoom(0));
-    let zoom_pill = Pill::around(&zoom, (0, 0));
-    let turn_tiles = button_with_name("Stack Tiles", Action::TurnTiles);
-    let turn_tiles_pill = Pill::around(&turn_tiles, (0, 0));
-    let private_label = card_label(Action::Nothing, Insets { left: GAP, right: GAP, ..none() });
-    set_label(&private_label, "Private");
-    private_label.set_visible(private::is_on() as _);
-    let extensions = button_with_name("Extensions", Action::ToggleExtensions);
-    let extensions_pill = Pill::around(&extensions, (0, 0));
-    let pinned_extensions: Vec<(LabelButton, Rc<Pill>)> = (0..EXTENSIONS)
-        .map(|index| {
-            let button = button("", "", Action::OpenPinnedExtension(index));
-            let pill = Pill::around(&button, (0, 0));
-            (button, pill)
-        })
-        .collect();
-    let extension_buttons = panel(None);
-    let parts = pinned_extensions.iter().map(|(_, pill)| pill).chain([&extensions_pill]);
-    let parts: Vec<_> = parts.map(|pill| (View::from(&pill.view), 0)).collect();
-    stack(&extension_buttons, true, none(), JOINED_GAP, &parts);
-    let downloads = button_with_name("Downloads", Action::ToggleDownloads);
-    let downloads_pill = Pill::around(&downloads, (0, 0));
-    let settings = button_with_name("Settings", Action::OpenPage(pages::Page::Settings));
-    let settings_pill = Pill::around(&settings, (0, 0));
-    let toggle_rail_room = panel(Some(BUTTON_SIZE));
     let toolbar = panel(None);
-    let bar_buttons = [panel(None), panel(None)];
-    let before = [&back_pill, &forward_pill, &reload_pill].map(|pill| (View::from(&pill.view), 0));
-    stack(&bar_buttons[0], true, none(), GAP, &before);
-    let after = [
-        (View::from(&zoom_pill.view), 0),
-        (View::from(&turn_tiles_pill.view), 0),
-        (View::from(&private_label), 0),
-        (View::from(&extension_buttons), 0),
-        (View::from(&settings_pill.view), 0),
-        (View::from(&downloads_pill.view), 0),
-        (View::from(&toggle_rail_room), 0),
-    ];
-    stack(&bar_buttons[1], true, none(), GAP, &after);
-    let tools =
-        [(View::from(&bar_buttons[0]), 0), (View::from(&address_pill.view), 1), (View::from(&bar_buttons[1]), 0)];
-    stack(&toolbar, true, Insets { left: 0, right: 0, ..even.clone() }, GAP, &tools);
+    let bar_place = panel(None);
+    bar_place.set_to_fill_layout();
+    stack(&toolbar, true, Insets { left: 0, right: 0, ..even.clone() }, 0, &[(View::from(&bar_place), 1)]);
     let pages = panel(None);
     let main = panel(None);
     let bar_slot = panel_create(Some(&mut RowHeight::new(GAP))).expect("CEF could not create a panel");
@@ -4533,11 +4318,7 @@ fn build(window: &Window) -> Ui {
         .map(|width| panel_create(Some(&mut FixedWidth::new(width.clone()))).expect("CEF could not create a panel"));
     panel_slot.set_visible(0);
 
-    let add_app = button_with_name("Add This Page as an App", Action::AddApp);
-    let add_app_pill = bar_pill(&add_app);
     let rail = panel(Some(BAR_WIDTH));
-    let top = GAP - 2 + ROW_HEIGHT;
-    stack(&rail, false, Insets { top, ..none() }, 0, &[(View::from(&add_app_pill.view), 0)]);
     let rail_gap = panel(Some(GAP));
     let toggle_rail = button_with_name("Hide Side Panel", Action::ToggleRail);
     let toggle_rail_pill = bar_pill(&toggle_rail);
@@ -4704,28 +4485,16 @@ fn build(window: &Window) -> Ui {
     let popup_card = Card::new(window, &popup_pages, true);
 
     let mut pills = vec![
-        star_pill.clone(),
-        site_pill.clone(),
-        extensions_pill.clone(),
         all_extensions_pill,
         new_tab_pill,
-        back_pill,
-        forward_pill,
-        reload_pill,
-        address_pill.clone(),
         reload_app_pill,
         app_menu_pill,
         close_app_pill,
-        add_app_pill,
         pin_tabs_pill.clone(),
         tab_menu_pill.clone(),
         new_group_pill.clone(),
         pin_panel_pill.clone(),
         toggle_rail_pill.clone(),
-        settings_pill.clone(),
-        zoom_pill.clone(),
-        turn_tiles_pill.clone(),
-        downloads_pill.clone(),
         all_downloads_pill,
         dismiss_pill,
         block_pill,
@@ -4736,25 +4505,17 @@ fn build(window: &Window) -> Ui {
     pills.extend(question.pills().into_iter().chain(find.pills()));
     pills.extend(suggestion_rows.iter().map(|row| row.pill.clone()));
     pills.extend(extension_rows.iter().flat_map(|row| [row.pill.clone(), row.pin_pill.clone()]));
-    pills.extend(pinned_extensions.iter().map(|(_, pill)| pill.clone()));
     pills.extend(download_rows.iter().flat_map(|row| [row.pill.clone(), row.remove_pill.clone()]));
     let mut glyphs = vec![
         (new_tab.clone(), paint::PLUS),
-        (back.clone(), paint::BACK),
-        (forward.clone(), paint::FORWARD),
-        (reload, paint::RELOAD),
         (reload_app, paint::RELOAD),
         (app_menu.clone(), paint::MORE),
         (close_app, paint::CLOSE),
-        (add_app.clone(), paint::PLUS),
         (pin_tabs.clone(), paint::PIN),
         (tab_menu.clone(), paint::MORE),
         (new_group.clone(), paint::GROUP),
         (pin_panel.clone(), paint::PIN),
         (toggle_rail.clone(), paint::SIDE_PANEL),
-        (extensions, paint::PUZZLE),
-        (settings, paint::GEAR),
-        (downloads, paint::DOWNLOAD),
         (dismiss, paint::CLOSE),
     ];
     glyphs.extend(find.glyphs());
@@ -4780,30 +4541,22 @@ fn build(window: &Window) -> Ui {
         sidebar_overlay,
         glyphs,
         pills,
-        rail_gaps: [toggle_rail_room, rail_gap],
+        rail_gap,
         toggle_rail,
         toggle_rail_pill,
         toggle_rail_overlay,
         suggestion_rows,
         suggestion_card,
-        downloads_pill,
         download_rows,
         all_downloads,
         download_card,
-        extensions_pill,
         extension_rows,
         all_extensions,
         extension_list,
         extension_card,
-        pinned_extensions,
         popup_pages,
         popup_card,
-        star,
-        star_pill,
-        site_button,
-        site_pill,
         site,
-        settings_pill,
         request_site,
         request_wish,
         request_answers: [block, allow],
@@ -4816,18 +4569,11 @@ fn build(window: &Window) -> Ui {
         new_tab,
         tab_list,
         sidebar_space,
-        back,
-        forward,
-        address,
-        address_pill,
-        insecure,
-        zoom,
-        zoom_pill,
+        top_bar: WebPanel::new(window, pages::Page::TopBar),
         toolbar,
         bar_host,
         bar_card,
         bar_slot,
-        bar_buttons,
         bar_edge,
         sidebar_gap,
         main,
@@ -4842,8 +4588,6 @@ fn build(window: &Window) -> Ui {
         tabs_edge,
         beside_tabs,
         tiles,
-        turn_tiles,
-        turn_tiles_pill,
         panel: sliding_panel,
         panel_shape,
         panel_overlay,
@@ -4853,13 +4597,16 @@ fn build(window: &Window) -> Ui {
         panel_corners,
         cover,
         rail,
+        rail_page: WebPanel::new(window, pages::Page::Rail),
         rail_host,
         rail_card,
         rail_edge,
-        add_app,
     };
     uncover(&ui);
     arrange(&ui, false);
+    // Only now, because CEF accepts no other page before Chromium's own one.
+    bar_place.add_child_view(Some(&mut View::from(&ui.top_bar.0)));
+    ui.rail.add_child_view(Some(&mut View::from(&ui.rail_page.0)));
     ui
 }
 
@@ -4979,10 +4726,6 @@ wrap_button_delegate! {
             animate_buttons();
             let state = button.map_or(ButtonState::NORMAL, |button| button.state());
             match self.action {
-                Action::OpenPinnedExtension(index) => touched(Item::Pin(index), state),
-                Action::ToggleExtensions if state == ButtonState::HOVERED => touched(Item::AfterPins, state),
-                Action::ToggleApp(id) => touched(Item::App(id), state),
-                Action::AddApp if state == ButtonState::HOVERED => touched(Item::AfterApps, state),
                 Action::TileEdge(index) => touched(Item::TileEdge(index), state),
                 Action::TilePlace(place) if state == ButtonState::HOVERED => touched(Item::Tile(place), state),
                 // The button was released where nothing can be dropped.
@@ -5019,47 +4762,6 @@ wrap_textfield_delegate! {
     impl TextfieldDelegate {
         fn on_after_user_action(&self, _textfield: Option<&mut Textfield>) {
             later(self.action, 0);
-        }
-    }
-}
-
-wrap_textfield_delegate! {
-    struct AddressBar {}
-
-    impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 1, height: BUTTON_SIZE }
-        }
-
-        fn on_focus(&self, _view: Option<&mut View>) {
-            // Deferred, because the click that gives focus then places the cursor.
-            later(Action::SelectAddress, 0);
-            later(Action::Render, 0);
-        }
-
-        fn on_blur(&self, _view: Option<&mut View>) {
-            later(Action::Render, 0);
-        }
-    }
-
-    impl TextfieldDelegate {
-        fn on_after_user_action(&self, _textfield: Option<&mut Textfield>) {
-            later(Action::AddressEdited, 0);
-        }
-
-        fn on_key_event(&self, _textfield: Option<&mut Textfield>, event: Option<&KeyEvent>) -> i32 {
-            let Some(event) = event else { return 0 };
-            if event.type_ != KeyEventType::RAWKEYDOWN {
-                return 0;
-            }
-            match event.windows_key_code {
-                VK_RETURN => address_entered(),
-                VK_ESCAPE => address_escaped(),
-                VK_DOWN => choose_suggestion(1),
-                VK_UP => choose_suggestion(-1),
-                _ => return 0,
-            }
-            1
         }
     }
 }
@@ -5103,7 +4805,7 @@ wrap_window_delegate! {
             let file = self.data_dir.join("apps");
             // Going on without the list would overwrite it at the next change.
             let list = apps::load(&file).unwrap_or_else(|error| panic!("Could not read {}: {error}", file.display()));
-            list.into_iter().for_each(add_app_button);
+            list.into_iter().for_each(list_app);
             for (id, (key, modifiers, _)) in SHORTCUTS.iter().enumerate() {
                 let held = |modifier: u8| (modifiers & modifier != 0) as i32;
                 window.set_accelerator(id as i32, *key, held(SHIFT), held(CTRL), held(ALT), 1);

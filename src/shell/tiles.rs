@@ -94,7 +94,7 @@ impl Shell {
         tiling.is_none_or(|tiling| self.tiled(tiling.id).count() < TILES)
     }
 
-    fn is_stacked(&self) -> bool {
+    pub fn is_stacked(&self) -> bool {
         self.active_tab().and_then(|tab| tab.tiling).is_some_and(|tiling| tiling.stacked)
     }
 
@@ -374,14 +374,6 @@ pub fn render(shell: &Shell, ui: &Ui, theme: Theme) {
         button.set_background_color(0);
     }
     arrange(shell, ui);
-
-    let stacked = shell.is_stacked();
-    let turn = CefString::from(if stacked { "Show Tiles Side by Side" } else { "Stack Tiles" });
-    let glyph = if stacked { paint::TILES } else { paint::STACKED_TILES };
-    ui.turn_tiles.set_image(ButtonState::NORMAL, paint::glyph(glyph, theme.foreground).as_mut());
-    ui.turn_tiles.set_accessible_name(Some(&turn));
-    ui.turn_tiles.set_tooltip_text(Some(&turn));
-    ui.turn_tiles_pill.view.set_visible(is_tiled as _);
 }
 
 /// The app panel covers the pages past `uncovered`, but not their corners, which lie on top.

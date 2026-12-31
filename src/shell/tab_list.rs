@@ -1,16 +1,14 @@
-//! The tab list. It's a web page, because CEF tells native views nothing about right clicks, drags or held keys.
-//!
-//! `pages/tabs.html` draws the rows it gets from here, and sends back what the user does with them.
+//! The tab list, which `pages/tabs.html` draws.
 
-use super::*;
+use super::{
+    web_panel::{Icons, WebPanel, css, path},
+    *,
+};
 use crate::containers::Container;
-
-/// Before a crashed list loads again, so that one that always crashes doesn't keep the processor busy.
-const RELOAD_MS: i64 = 500;
 
 #[derive(Clone)]
 pub struct TabList {
-    view: BrowserView,
+    pub page: WebPanel,
     /// Cuts the page off while the sidebar is closed, so that it never has to lay itself out again.
     pub clip: Panel,
 }
@@ -19,7 +17,7 @@ pub struct TabList {
 #[derive(Clone, Default)]
 pub struct Sent {
     rows: Rc<str>,
-    icons: HashMap<u32, Rc<[u8]>>,
+    icons: Icons,
 }
 
 impl Sent {
@@ -31,33 +29,10 @@ impl Sent {
 
 impl TabList {
     pub fn new(window: &Window) -> Self {
-        let background_color = theme(&Panel::from(window)).frame;
-        let view = browser_view_create(
-            Some(&mut ListClient::new()),
-            Some(&pages::Page::Tabs.url().into()),
-            Some(&BrowserSettings { background_color, ..Default::default() }),
-            None,
-            None,
-            Some(&mut ListView::new()),
-        )
-        .expect("CEF could not create the tab list");
+        let page = WebPanel::new(window, pages::Page::Tabs);
         let clip = sliding();
-        clip.add_child_view(Some(&mut View::from(&view)));
-        Self { view, clip }
-    }
-
-    pub fn bounds(&self) -> Rect {
-        self.view.bounds_in_screen()
-    }
-
-    pub fn reload(&self) {
-        self.view.browser().iter().for_each(|browser| browser.reload());
-    }
-
-    fn run_script(&self, script: &str) {
-        if let Some(frame) = self.view.browser().and_then(|browser| browser.main_frame()) {
-            frame.execute_java_script(Some(&script.into()), None, 0);
-        }
+        clip.add_child_view(Some(&mut View::from(&page.0)));
+        Self { page, clip }
     }
 
     pub fn place(&self, shell: &Shell, width: i32, expanded_width: i32) {
@@ -68,19 +43,7 @@ impl TabList {
     }
 
     pub fn send(&self, shell: &Shell, theme: Theme) {
-        // The zoom that the user chose for all websites isn't meant for the list. CEF takes 0 for that zoom, not 100%.
-        if let Some(host) = self.view.browser().and_then(|browser| browser.host())
-            && host.zoom_level().abs() > 0.01
-        {
-            host.set_zoom_level(0.0001);
-        }
-        let css = |color: u32| format!("#{:06x}{:02x}", color & 0xFF_FFFF, color >> 24);
-        let path = |glyph: Glyph| {
-            let line = |line: &&[(f32, f32)]| {
-                line.iter().map(|(x, y)| format!("{x} {y}")).collect::<Vec<_>>().join("L")
-            };
-            glyph.iter().map(|part| format!("M{}", line(part))).collect::<String>()
-        };
+        self.page.reset_zoom();
         let floats = shell.expanded() && !shell.pinned.tabs;
         let colors = [
             if floats { theme.card } else { theme.frame },
@@ -145,18 +108,11 @@ impl TabList {
         }
 
         let icon = |tab: &Tab| Some((tab.id, tab.page.icon.as_ref()?.png.clone()));
-        let icons: HashMap<u32, Rc<[u8]>> = shell.tabs.iter().filter_map(icon).collect();
-        let old = &shell.sent_list.icons;
-        let gone = old.keys().filter(|id| !icons.contains_key(id)).map(|id| format!("[{id},''],"));
-        let is_new = |(id, png): &(&u32, &Rc<[u8]>)| old.get(id).is_none_or(|old| !Rc::ptr_eq(old, png));
-        let new = icons.iter().filter(is_new).map(|(id, png)| format!("[{id},{:?}],", pages::base64(png)));
-        let changed: String = gone.chain(new).collect();
-        if !changed.is_empty() {
-            self.run_script(&format!("window.icons?.([{changed}])"));
-        }
+        let icons: Icons = shell.tabs.iter().filter_map(icon).collect();
+        self.page.send_icons(&shell.sent_list.icons, &icons);
         let rows: Rc<str> = format!("window.show?.({},{colors:?},[{rows}])", shell.expanded()).into();
         if rows != shell.sent_list.rows {
-            self.run_script(&rows);
+            self.page.run_script(&rows);
         }
         update(|shell| shell.sent_list = Sent { rows, icons });
     }
@@ -171,15 +127,9 @@ fn item(kind: &str, id: &str) -> Option<Item> {
     }
 }
 
-/// Runs what the page asks for. A tab can show the page's address too, but then it asks in vain.
-pub fn run(browser: &Browser, command: &[String]) {
-    let Some((shell, ui)) = snapshot() else { return };
-    let list = &ui.tab_list;
-    if !shows(&list.view, browser) {
-        return;
-    }
-    let command: Vec<&str> = command.iter().map(String::as_str).collect();
-    match command[..] {
+pub fn run(shell: &Shell, ui: &Ui, command: &[&str]) {
+    let list = &ui.tab_list.page;
+    match *command {
         ["ready"] => {
             // After a crash, nobody would say when the button is released.
             lift::finish(false);
@@ -214,15 +164,15 @@ pub fn run(browser: &Browser, command: &[String]) {
         }
         ["lift", kind, id] => item(kind, id).into_iter().for_each(lift::start),
         ["drag", x, y, middle] => {
-            let (Ok(x), Ok(y), Ok(middle)) = (x.parse::<i32>(), y.parse::<i32>(), middle.parse()) else { return };
-            let (origin, window) = (list.bounds(), ui.window.client_area_bounds_in_screen());
-            lift::follow(&Point { x: origin.x - window.x + x, y: origin.y - window.y + y }, middle);
+            let (Some(place), Ok(middle)) = (list.point(x, y), middle.parse()) else { return };
+            let window = ui.window.client_area_bounds_in_screen();
+            lift::follow(&Point { x: place.x - window.x, y: place.y - window.y }, middle);
         }
         ["drop", keep] => lift::finish(keep == "1"),
         ["menu", kind, id, x, y] => {
-            let (Ok(x), Ok(y)) = (x.parse::<i32>(), y.parse::<i32>()) else { return };
-            let origin = list.bounds();
-            open_menu(&shell, &ui.window, item(kind, id), Point { x: origin.x + x, y: origin.y + y });
+            if let Some(place) = list.point(x, y) {
+                open_menu(shell, &ui.window, item(kind, id), place);
+            }
         }
         _ => {}
     }
@@ -334,97 +284,6 @@ wrap_menu_model_delegate! {
             update(|shell| shell.hold_until = Some(Instant::now() + Duration::from_millis(HOLD_MS as u64)));
             later(Action::CheckHover, HOLD_MS + HOVER_DELAY_MS);
             later(Action::TabMenuClosed, HOVER_DELAY_MS);
-        }
-    }
-}
-
-wrap_browser_view_delegate! {
-    struct ListView {}
-
-    impl ViewDelegate {}
-
-    impl BrowserViewDelegate {
-        fn browser_runtime_style(&self) -> RuntimeStyle {
-            RuntimeStyle::ALLOY
-        }
-    }
-}
-
-wrap_client! {
-    struct ListClient;
-
-    impl Client {
-        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
-            Some(ListLifeSpan::new())
-        }
-        fn request_handler(&self) -> Option<RequestHandler> {
-            Some(ListRequests::new())
-        }
-        fn focus_handler(&self) -> Option<FocusHandler> {
-            Some(ListFocus::new())
-        }
-        fn drag_handler(&self) -> Option<DragHandler> {
-            Some(ListDrag::new())
-        }
-    }
-}
-
-wrap_life_span_handler! {
-    struct ListLifeSpan;
-
-    impl LifeSpanHandler {
-        fn on_after_created(&self, browser: Option<&mut Browser>) {
-            browser.iter().for_each(|browser| handlers::browser_opened(browser));
-        }
-        fn on_before_close(&self, browser: Option<&mut Browser>) {
-            browser.iter().for_each(|browser| handlers::browser_closed(browser));
-        }
-    }
-}
-
-wrap_request_handler! {
-    struct ListRequests;
-
-    impl RequestHandler {
-        fn on_render_process_terminated(
-            &self,
-            _browser: Option<&mut Browser>,
-            _status: TerminationStatus,
-            _error_code: i32,
-            _error_string: Option<&CefString>,
-        ) {
-            update(|shell| shell.list_hovered = false);
-            later(Action::ReloadTabList, RELOAD_MS);
-        }
-    }
-}
-
-wrap_focus_handler! {
-    struct ListFocus;
-
-    impl FocusHandler {
-        fn on_set_focus(&self, _browser: Option<&mut Browser>, _source: FocusSource) -> i32 {
-            1
-        }
-        /// A click takes the focus without asking. The sidebar never keeps it.
-        fn on_got_focus(&self, _browser: Option<&mut Browser>) {
-            take_focus_back();
-        }
-    }
-}
-
-wrap_drag_handler! {
-    struct ListDrag;
-
-    impl DragHandler {
-        /// Otherwise a dropped file or link would open in place of the list.
-        fn on_drag_enter(
-            &self,
-            _browser: Option<&mut Browser>,
-            _drag_data: Option<&mut DragData>,
-            _mask: DragOperationsMask,
-        ) -> i32 {
-            1
         }
     }
 }

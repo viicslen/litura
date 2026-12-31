@@ -150,7 +150,7 @@ impl Editor {
     }
 
     pub fn place(&self, shell: &Shell, ui: &Ui, theme: Theme, window: &Rect) {
-        let list = ui.tab_list.bounds();
+        let list = ui.tab_list.page.bounds();
         let y = list.y - window.y + shell.edited_y.unwrap_or_default();
         let bounds = Rect {
             x: list.x - window.x + GAP,

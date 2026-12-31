@@ -373,14 +373,8 @@ mod tests {
 
     #[test]
     fn rounds_corners_and_keeps_padding_empty() {
-        let shape = Rounded {
-            width: 40,
-            height: 40,
-            pad: (4, 0),
-            radii: (10, 2),
-            fill: 0xFF11_2233,
-            outline: 0xFF44_5566,
-        };
+        let shape =
+            Rounded { width: 40, height: 40, pad: (4, 0), radii: (10, 2), fill: 0xFF11_2233, outline: 0xFF44_5566 };
         assert_eq!(shape.color_at(20.0, 20.0), 0xFF11_2233);
         assert_eq!(shape.color_at(20.0, 0.25), 0xFF44_5566);
         assert_eq!(shape.color_at(4.5, 0.5) >> 24, 0);

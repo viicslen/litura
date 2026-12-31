@@ -16,6 +16,11 @@
           installPhase = "touch $out";
           postFixup = "";
         });
+        fmt = pkgs.runCommand "litura-fmt" { nativeBuildInputs = with pkgs; [ cargo rustfmt ]; } ''
+          cd ${self}
+          cargo fmt --check
+          touch $out
+        '';
       };
       apps.x86_64-linux.update = {
         type = "app";

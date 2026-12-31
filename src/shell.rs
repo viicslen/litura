@@ -4231,8 +4231,7 @@ fn download_row(index: usize) -> DownloadRow {
     let content = panel(None);
     let padding = Insets { right: GAP, ..Default::default() };
     stack(&content, true, padding, 0, &[(View::from(&text), 1), (View::from(&remove_pill.view), 0)]);
-    let view = panel_create(Some(&mut RowHeight::new(DOWNLOAD_HEIGHT)))
-        .expect("CEF could not create a download");
+    let view = panel_create(Some(&mut RowHeight::new(DOWNLOAD_HEIGHT))).expect("CEF could not create a download");
     let pill = Pill::new(view, View::from(&content), &[&name, &status, &remove], (GAP / 2, 1), RADIUS);
     DownloadRow { name, status, remove, pill: Rc::new(pill), remove_pill }
 }

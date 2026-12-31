@@ -32,6 +32,8 @@ pub enum Page {
     Passwords,
     Permissions,
     Tabs,
+    TopBar,
+    Rail,
 }
 
 /// What one of Chromium's own pages has to run.
@@ -52,6 +54,8 @@ impl Page {
             Self::Passwords => "litura://passwords/",
             Self::Permissions => "litura://permissions/",
             Self::Tabs => "litura://tabs/",
+            Self::TopBar => "litura://top-bar/",
+            Self::Rail => "litura://rail/",
         }
     }
 
@@ -66,6 +70,8 @@ impl Page {
             Self::Passwords,
             Self::Permissions,
             Self::Tabs,
+            Self::TopBar,
+            Self::Rail,
         ]
         .into_iter()
         .find(|page| url.starts_with(page.url()))
@@ -81,14 +87,14 @@ impl Page {
             Self::ClearData => paint::TRASH,
             Self::Passwords => paint::KEY,
             Self::Permissions => paint::LOCK,
-            Self::Tabs => paint::PAGE,
+            Self::Tabs | Self::TopBar | Self::Rail => paint::PAGE,
         }
     }
 
     /// The script for a command of a page that only passes on what Chromium answers. They all know `list`.
     pub fn script(self, command: &str, values: &[String]) -> Option<Script> {
         match self {
-            Self::Settings | Self::History | Self::Tabs => None,
+            Self::Settings | Self::History | Self::Tabs | Self::TopBar | Self::Rail => None,
             Self::Bookmarks => bookmarks::script(command, values),
             Self::Downloads => downloads::script(command, values),
             Self::Extensions => extensions::script(command, values),
@@ -109,6 +115,8 @@ impl Page {
             Self::Passwords => include_str!("pages/passwords.html"),
             Self::Permissions => include_str!("pages/permissions.html"),
             Self::Tabs => include_str!("pages/tabs.html"),
+            Self::TopBar => include_str!("pages/top-bar.html"),
+            Self::Rail => include_str!("pages/rail.html"),
         }
     }
 }
@@ -148,8 +156,8 @@ pub struct ListedApp {
 pub enum Command {
     /// Passed on to one of Chromium's own pages, with the values.
     Ask(Page, String, Vec<String>),
-    /// From the tab list, which `tab_list::run` checks.
-    Tabs(Vec<String>),
+    /// From a part of the interface, which `web_panel::run` checks.
+    Interface(Page, Vec<String>),
     Choose {
         row: usize,
         option: usize,
@@ -183,8 +191,8 @@ pub enum Command {
 }
 
 fn command(page: Page, text: &str) -> Option<Command> {
-    if page == Page::Tabs {
-        return Some(Command::Tabs(text.split('/').map(address::percent_decode).collect()));
+    if matches!(page, Page::Tabs | Page::TopBar | Page::Rail) {
+        return Some(Command::Interface(page, text.split('/').map(address::percent_decode).collect()));
     }
     let mut parts = text.split('/');
     let name = parts.next()?;
@@ -319,6 +327,8 @@ wrap_scheme_handler_factory! {
             let (kind, text) = match url.rsplit('/').next() {
                 Some("style.css") => ("text/css", include_str!("pages/style.css")),
                 Some("page.js") => ("text/javascript", include_str!("pages/page.js")),
+                Some("panel.css") => ("text/css", include_str!("pages/panel.css")),
+                Some("panel.js") => ("text/javascript", include_str!("pages/panel.js")),
                 _ => ("text/html", page.html()),
             };
             // CEF copies the data.
@@ -400,7 +410,10 @@ mod tests {
         }
         assert_eq!(command(Page::Downloads, "folder/7"), Some(Command::OpenDownload { id: 7, in_folder: true }));
         assert_eq!(command(Page::Downloads, "file/..%2Fa"), None);
-        assert_eq!(command(Page::Tabs, "close/7"), Some(Command::Tabs(vec!["close".into(), "7".into()])));
+        assert_eq!(
+            command(Page::Tabs, "close/7"),
+            Some(Command::Interface(Page::Tabs, vec!["close".into(), "7".into()]))
+        );
         assert_eq!(
             command(Page::Passwords, "add/a%2Fb/%22"),
             Some(Command::Ask(Page::Passwords, "add".into(), vec!["a/b".into(), "\"".into()]))

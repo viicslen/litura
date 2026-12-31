@@ -74,9 +74,9 @@
 <body>
 <main></main>
 <script src="/page.js"></script>
+<script src="/panel.js"></script>
 <script>
   const list = document.querySelector('main');
-  const still = matchMedia('(prefers-reduced-motion: reduce)');
   const elements = new Map();
   const icons = new Map();
   let open = false;
@@ -84,12 +84,6 @@
   // What the pointer drags, and the copy of it that follows the pointer.
   let drag, hand;
 
-  const svg = path => {
-    const element = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    element.setAttribute('viewBox', '0 0 16 16');
-    element.appendChild(document.createElementNS(element.namespaceURI, 'path')).setAttribute('d', path);
-    return element;
-  };
   const CLOSE = 'M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5';
   const keyOf = row => row.kind + row.id;
 
@@ -98,7 +92,7 @@
     const wanted = png || (row.sound && !open && !row.asks ? row.sound : row.glyph);
     if (element.icon === wanted) return;
     element.icon = wanted;
-    const icon = png ? Object.assign(new Image(), { src: 'data:image/png;base64,' + png, alt: '', draggable: false }) : svg(wanted);
+    const icon = png ? image(png) : svg(wanted);
     element.querySelector('.main').firstChild.replaceWith(icon);
   };
   const small = (pill, name, command, path) => {
@@ -175,9 +169,8 @@
   };
 
   let activeId;
-  window.show = (isOpen, [back, ink, selected, accent], newRows) => {
-    const style = document.body.style;
-    Object.entries({ back, ink, selected, accent }).forEach(([name, color]) => style.setProperty('--' + name, color));
+  window.show = (isOpen, colors, newRows) => {
+    setColors(colors);
     open = isOpen;
     rows = newRows;
     if (drag?.moving && !hand && rows.some(row => row.lifted)) pickUp();
@@ -214,6 +207,7 @@
     elements.forEach(element => drawIcon(element, element.row));
   };
 
+  leaveFocus();
   const rowAt = event => event.target.closest?.('.row');
   document.documentElement.addEventListener('mouseenter', () => send('hover', 1));
   document.documentElement.addEventListener('mouseleave', () => send('hover', 0));
@@ -228,10 +222,6 @@
     const row = rowAt(event)?.row ?? { kind: 'space', id: 0 };
     send('menu', row.kind, row.id, event.clientX, event.clientY);
   });
-  // Otherwise it would zoom the list.
-  addEventListener('wheel', event => event.ctrlKey && event.preventDefault(), { passive: false });
-  // Otherwise the middle button starts to scroll.
-  addEventListener('mousedown', event => event.button === 1 && event.preventDefault());
   addEventListener('auxclick', event => {
     const row = rowAt(event)?.row;
     if (event.button === 1 && row?.kind === 'tab') send('close', row.id);

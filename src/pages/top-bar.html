@@ -1,0 +1,234 @@
+<!doctype html>
+<!-- The top bar. src/shell/top_bar.rs sends its state and runs the commands. -->
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; img-src data:">
+<title>Top Bar</title>
+<link rel="stylesheet" href="/panel.css">
+<style>
+  body, .part { display: flex; gap: 6px; }
+  .part { flex: none; align-items: center; }
+  .prompt .part { display: none; }
+  #field {
+    flex: 1; min-width: 0; display: flex; align-items: center; border: 1px solid transparent; border-radius: 18px;
+    background: color-mix(in srgb, var(--ink) 8%, transparent); background-clip: border-box; transition: border-color var(--ease);
+  }
+  .editing #field { border-color: var(--accent); }
+  #field button { min-width: 28px; height: 28px; margin: 3px; }
+  #address {
+    all: unset; flex: 1; min-width: 0; height: 100%; padding: 0 13px; user-select: text; cursor: text;
+  }
+  #site:not([hidden]) ~ #address { padding-left: 5px; }
+  #address::placeholder { color: color-mix(in srgb, var(--ink) 60%, transparent); }
+  #address::selection { background: none; }
+  .editing #address::selection { background: var(--selected); }
+  #insecure { flex: none; padding: 0 8px 0 5px; }
+  #site .rest, #site:hover .status, #site.chosen .status { display: none; }
+  #site:hover .rest, #site.chosen .rest { display: block; }
+  #star.on { color: var(--accent); }
+  #zoom { padding: 0 8px; }
+  #private { padding: 0 6px; }
+  #room { width: 36px; }
+  /* Buttons that belong together. */
+  #extension-buttons, #pins { display: flex; gap: 2px; }
+  #pins:not(:empty) { margin-right: 0; }
+  #pins:empty { display: none; }
+  #pins button, #pins:not(:empty) + button { --light: 8%; border-radius: 2px; }
+  #pins button:hover, #pins + button:hover { --light: 16%; }
+  #pins button:active, #pins + button:active { --light: 24%; }
+  #pins .slot:first-child button { border-radius: 10px 2px 2px 10px; }
+  #pins:not(:empty) + button { border-radius: 2px 10px 10px 2px; }
+  #pins .slot.lifted button { border-radius: 10px; }
+  .badge { font-size: 12px; opacity: .7; }
+  .badge:empty { display: none; }
+  .slot button:has(.badge:not(:empty)) { padding: 0 8px; }
+</style>
+<body role="toolbar" aria-label="Top Bar">
+<div class="part">
+  <button id="back" title="Back"></button>
+  <button id="forward" title="Forward"></button>
+  <button id="reload" title="Reload"></button>
+</div>
+<div id="field">
+  <button id="site" title="Site Permissions" hidden></button>
+  <span id="insecure" title="Others could read or change what you send to this site." hidden>Not Secure</span>
+  <input id="address" aria-label="Address and Search" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <button id="star" hidden></button>
+</div>
+<div class="part">
+  <button id="zoom" title="Reset Zoom" hidden></button>
+  <button id="tiles" hidden></button>
+  <span id="private" hidden>Private</span>
+  <div id="extension-buttons"><div id="pins"></div><button id="extensions" title="Extensions"></button></div>
+  <button id="settings" title="Settings"></button>
+  <button id="downloads" title="Downloads" hidden></button>
+  <div id="room"></div>
+</div>
+<script src="/page.js"></script>
+<script src="/panel.js"></script>
+<script>
+  const get = id => document.getElementById(id);
+  const address = get('address');
+  const pins = get('pins');
+  const slots = new Map();
+  let paths;
+  let icons = new Map();
+
+  const name = (button, text) => {
+    button.title = text;
+    button.setAttribute('aria-label', text);
+  };
+  const choose = (button, on) => {
+    button.classList.toggle('chosen', on);
+    button.setAttribute('aria-pressed', on);
+  };
+  const drawGlyph = (button, glyph) => {
+    if (button.glyph === glyph) return;
+    button.glyph = glyph;
+    button.replaceChildren(svg(paths[glyph]));
+  };
+  const drawIcon = slot => {
+    const png = icons.get(slot.pin.id);
+    if (slot.icon === png) return;
+    slot.icon = png;
+    slot.firstChild.firstChild.replaceWith(png ? image(png) : svg(paths.extension));
+  };
+  const drawPin = pin => {
+    let slot = slots.get(pin.id);
+    if (!slot) {
+      slot = document.createElement('div');
+      slot.className = 'slot';
+      const button = add(slot, 'button');
+      button.append(svg(paths.extension));
+      add(button, 'span', 'badge');
+      slots.set(pin.id, slot);
+    }
+    slot.pin = pin;
+    const button = slot.firstChild;
+    name(button, pin.badge ? `${pin.name}, ${pin.badge}` : pin.name);
+    choose(button, pin.open);
+    button.lastChild.textContent = pin.short;
+    drawIcon(slot);
+    return slot;
+  };
+
+  let placed;
+  const tellPlaces = () => {
+    const end = element => Math.round(element.getBoundingClientRect().right);
+    const { left, width } = get('field').getBoundingClientRect();
+    const places = [Math.round(left), Math.round(width), end(get('downloads')), end(get('extensions')), ...[...pins.children].map(end)];
+    if (String(places) === placed) return;
+    placed = String(places);
+    send('places', ...places);
+  };
+
+  window.glyphs = all => {
+    paths = all;
+    ['back', 'forward', 'reload', 'extensions', 'settings', 'downloads'].forEach(id => drawGlyph(get(id), id));
+  };
+  // The shell sends everything again once the page has its icons.
+  window.show = state => paths && afterDrag(() => {
+    setColors(state.colors);
+    document.body.classList.toggle('prompt', state.prompt);
+    document.body.classList.toggle('editing', state.editing);
+    get('back').disabled = !state.back;
+    get('forward').disabled = !state.forward;
+
+    const site = get('site');
+    site.hidden = get('star').hidden = !state.isSite;
+    if (site.glyph !== state.status) {
+      site.glyph = state.status;
+      site.replaceChildren(svg(paths[state.status]), svg(paths.site));
+      site.firstChild.classList.add('status');
+      site.lastChild.classList.add('rest');
+    }
+    const security = { secure: ', Secure', insecure: ', Not Secure' }[state.status] ?? '';
+    site.setAttribute('aria-label', 'Site Permissions' + security);
+    choose(site, state.siteOpen);
+    get('insecure').hidden = !state.insecure;
+    drawGlyph(get('star'), state.starred ? 'starred' : 'star');
+    get('star').classList.toggle('on', state.starred);
+    name(get('star'), state.starred ? 'Remove Bookmark' : 'Add Bookmark');
+    address.placeholder = state.history ? 'Search History' : 'e.g. search.nixos.org';
+
+    get('zoom').hidden = state.zoom === 100;
+    get('zoom').textContent = state.zoom + '%';
+    get('tiles').hidden = !state.tiles;
+    drawGlyph(get('tiles'), state.tiles === 'stacked' ? 'tiles' : 'stacked');
+    name(get('tiles'), state.tiles === 'stacked' ? 'Show Tiles Side by Side' : 'Stack Tiles');
+    get('private').hidden = !state.isPrivate;
+    const shown = state.pins.map(drawPin);
+    arrange(pins, shown);
+    slots.forEach((slot, id) => shown.includes(slot) || slots.delete(id));
+    choose(get('extensions'), state.extensionsOpen);
+    choose(get('settings'), state.settingsOpen);
+    get('downloads').hidden = !state.downloads;
+    choose(get('downloads'), state.downloadsOpen);
+    get('room').hidden = !state.room;
+    document.body.classList.add('ready');
+    tellPlaces();
+  });
+  window.icons = pairs => {
+    icons = new Map(pairs);
+    slots.forEach(drawIcon);
+  };
+
+  // What the user typed counts more than what the shell sent before it knew.
+  let edits = 0;
+  window.write = (seen, text, atEnd) => {
+    if (seen < edits) return;
+    address.value = text;
+    const cursor = atEnd ? text.length : 0;
+    address.setSelectionRange(cursor, cursor);
+    // Shows the start of a long address, not its end.
+    address.scrollLeft = atEnd ? address.scrollWidth : 0;
+  };
+  window.edit = seen => {
+    address.focus();
+    if (seen === edits) address.select();
+  };
+  address.addEventListener('input', () => send('typed', ++edits, address.value));
+  address.addEventListener('keydown', event => {
+    if (event.isComposing) return;
+    const command = { Enter: 'enter', Escape: 'escape', ArrowDown: 'next', ArrowUp: 'previous' }[event.key];
+    if (!command) return;
+    event.preventDefault();
+    if (command === 'enter') send('enter', address.value);
+    else send(command);
+  });
+  // The first click selects everything, unless the user selected a part with it.
+  let wasFocused;
+  address.addEventListener('mousedown', () => wasFocused = document.body.classList.contains('editing'));
+  address.addEventListener('mouseup', event => {
+    if (event.button === 0 && !wasFocused && address.selectionStart === address.selectionEnd) address.select();
+  });
+
+  leaveFocus(address);
+  holdOpen();
+  sortable(pins, false, (slot, to) => send('move', slot.pin.id, to));
+  const pinAt = event => event.target.closest?.('.slot')?.pin;
+  addEventListener('focusin', event => send('focus', event.target === address ? 'address' : 'button', pinAt(event)?.id ?? ''));
+  addEventListener('click', event => {
+    const pin = pinAt(event);
+    const button = event.target.closest('button');
+    if (pin) send('pin', pin.id);
+    else if (button) send(button.id);
+  });
+  addEventListener('contextmenu', event => {
+    if (event.target === address) return;
+    event.preventDefault();
+    const pin = pinAt(event);
+    if (pin) send('menu', pin.id, event.clientX, event.clientY);
+  });
+  // The address takes text. Anything else would open in place of the bar.
+  const refuse = event => {
+    if (event.target === address && !event.dataTransfer.types.includes('Files')) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'none';
+  };
+  addEventListener('dragover', refuse);
+  addEventListener('drop', refuse);
+  addEventListener('resize', tellPlaces);
+
+  send('ready');
+</script>

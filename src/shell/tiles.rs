@@ -150,6 +150,10 @@ pub fn tab_beside(browser: &Browser) -> Option<u32> {
 }
 
 pub fn page_focused(browser: &Browser) {
+    if let Some((_, ui)) = snapshot() {
+        // Otherwise Tab would stop at this panel too, see `free_focus`.
+        ui.pages.set_focusable(0);
+    }
     if let Some(id) = tab_beside(browser) {
         later(Action::ActivateTab(id), 0);
     }

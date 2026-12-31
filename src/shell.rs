@@ -1769,6 +1769,7 @@ fn drop_tab(id: u32) {
             select_tab(neighbor.id);
         }
     }
+    free_focus(&ui, &tab.page);
     tab.tile.frame.set_visible(0);
     if tab.page.is_chrome() {
         tab.page.view.set_visible(0);
@@ -2238,6 +2239,15 @@ fn focus_page() {
             page.view.request_focus();
         }
         _ => ui.address.request_focus(),
+    }
+}
+
+/// Hiding the view with the focus moves it on as if Tab was pressed, often to the first link of the next page. A page
+/// takes the focus too late to prevent that, so the panel around the pages holds it until then.
+fn free_focus(ui: &Ui, page: &Page) {
+    if page.view.has_focus() != 0 {
+        ui.pages.set_focusable(1);
+        ui.pages.request_focus();
     }
 }
 
@@ -3795,8 +3805,9 @@ fn render() {
     ui.panel_pages.set_background_color(around);
     ui.panel_corners.draw(around, theme.card_outline);
     ui.page_corners.draw(theme.frame, theme.card_outline);
-    tiles::render(&shell, &ui, theme);
     let shown = shell.shown_ids();
+    shell.tabs.iter().filter(|tab| !shown.contains(&tab.id)).for_each(|tab| free_focus(&ui, &tab.page));
+    tiles::render(&shell, &ui, theme);
     for (button, glyph) in &ui.glyphs {
         button.set_image(ButtonState::NORMAL, paint::glyph(glyph, theme.foreground).as_mut());
         button.set_image(ButtonState::DISABLED, paint::glyph(glyph, fade(theme.foreground, 0.35)).as_mut());

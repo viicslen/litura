@@ -45,13 +45,8 @@ impl TabList {
     pub fn send(&self, shell: &Shell, theme: Theme) {
         self.page.reset_zoom();
         let floats = shell.expanded() && !shell.pinned.tabs;
-        let colors = [
-            if floats { theme.card } else { theme.frame },
-            theme.foreground,
-            theme.selected,
-            theme.accent,
-        ]
-        .map(css);
+        let colors =
+            [if floats { theme.card } else { theme.frame }, theme.foreground, theme.selected, theme.accent].map(css);
 
         let (shown, listed) = (shell.shown_ids(), shell.listed());
         let is_lifted =

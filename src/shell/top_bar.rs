@@ -18,7 +18,7 @@ const GLYPHS: [(&str, Glyph); 14] = [
     ("tiles", paint::TILES),
     ("stacked", paint::STACKED_TILES),
     ("extensions", paint::PUZZLE),
-    ("settings", paint::GEAR),
+    ("menu", paint::MENU),
     ("downloads", paint::DOWNLOAD),
     ("extension", paint::PUZZLE),
 ];
@@ -47,18 +47,20 @@ pub struct Places {
     /// Where the buttons end.
     pub downloads: i32,
     pub extensions: i32,
+    pub menu: i32,
     pub pins: Vec<i32>,
 }
 
 impl Places {
     fn read(values: &[&str]) -> Option<Self> {
         let values: Vec<i32> = values.iter().map(|value| value.parse().ok()).collect::<Option<_>>()?;
-        let [address, address_width, downloads, extensions, pins @ ..] = &values[..] else { return None };
+        let [address, address_width, downloads, extensions, menu, pins @ ..] = &values[..] else { return None };
         Some(Self {
             address: *address,
             address_width: *address_width,
             downloads: *downloads,
             extensions: *extensions,
+            menu: *menu,
             pins: pins.into(),
         })
     }
@@ -133,8 +135,7 @@ pub fn send(shell: &Shell, ui: &Ui, theme: Theme) {
         Some(false) => "insecure",
         None => "site",
     };
-    // Chromium counts in steps of 20%.
-    let zoom = tab.page.host().map_or(100, |host| (100.0 * 1.2f64.powf(host.zoom_level())).round() as i32);
+    let zoom = tab.page.zoom_percent();
     let tiles = match shell.shown_ids().len() {
         ..2 => "",
         _ if shell.is_stacked() => "stacked",
@@ -149,7 +150,7 @@ pub fn send(shell: &Shell, ui: &Ui, theme: Theme) {
     let sent: Rc<str> = format!(
         "window.show?.({{colors:{colors:?},prompt:{},back:{can_go_back},forward:{can_go_forward},editing:{},\
          isSite:{},status:{status:?},insecure:{},siteOpen:{},starred:{},history:{},zoom:{zoom},tiles:{tiles:?},\
-         isPrivate:{},pins:[{}],extensionsOpen:{},settingsOpen:{},downloads:{},downloadsOpen:{},room:{}}})",
+         isPrivate:{},pins:[{}],extensionsOpen:{},menuOpen:{},downloads:{},downloadsOpen:{},room:{}}})",
         shell.prompt.is_some(),
         is_edited(shell, ui),
         url.is_some() && !is_new,
@@ -160,7 +161,7 @@ pub fn send(shell: &Shell, ui: &Ui, theme: Theme) {
         private::is_on(),
         pins.collect::<String>(),
         shell.show_extensions || popup == Some(None),
-        tab.page.is_own(pages::Page::Settings),
+        shell.menu.shown,
         !shell.downloads.is_empty(),
         shell.show_downloads,
         !shell.hides_rail() && !shell.rail_visible(),
@@ -215,7 +216,7 @@ pub fn run(shell: &Shell, ui: &Ui, panel: &WebPanel, command: &[&str]) {
         ["zoom"] => Action::Zoom(0),
         ["tiles"] => Action::TurnTiles,
         ["extensions"] => Action::ToggleExtensions,
-        ["settings"] => Action::OpenPage(pages::Page::Settings),
+        ["main-menu"] => Action::ToggleMenu,
         ["downloads"] => Action::ToggleDownloads,
         ["pin", id] => {
             let Some(index) = pin(id) else { return };
@@ -263,9 +264,16 @@ mod tests {
 
     #[test]
     fn reads_only_complete_places() {
-        let places = Places { address: 126, address_width: 800, downloads: 0, extensions: 990, pins: vec![940, 978] };
-        assert_eq!(Places::read(&["126", "800", "0", "990", "940", "978"]), Some(places));
-        assert_eq!(Places::read(&["126", "800", "0"]), None);
-        assert_eq!(Places::read(&["126", "800", "0", "x"]), None);
+        let places = Places {
+            address: 126,
+            address_width: 800,
+            downloads: 0,
+            extensions: 990,
+            menu: 1080,
+            pins: vec![940, 978],
+        };
+        assert_eq!(Places::read(&["126", "800", "0", "990", "1080", "940", "978"]), Some(places));
+        assert_eq!(Places::read(&["126", "800", "0", "990"]), None);
+        assert_eq!(Places::read(&["126", "800", "0", "990", "x"]), None);
     }
 }

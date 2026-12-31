@@ -10,7 +10,7 @@ use crate::{
     shell,
 };
 use cef::{wrapper::stream_resource_handler::StreamResourceHandler, *};
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 mod bookmarks;
 mod clear_data;
@@ -31,6 +31,7 @@ pub enum Page {
     ClearData,
     Passwords,
     Permissions,
+    About,
     Tabs,
     TopBar,
     Rail,
@@ -53,6 +54,7 @@ impl Page {
             Self::ClearData => "litura://clear-data/",
             Self::Passwords => "litura://passwords/",
             Self::Permissions => "litura://permissions/",
+            Self::About => "litura://about/",
             Self::Tabs => "litura://tabs/",
             Self::TopBar => "litura://top-bar/",
             Self::Rail => "litura://rail/",
@@ -69,6 +71,7 @@ impl Page {
             Self::ClearData,
             Self::Passwords,
             Self::Permissions,
+            Self::About,
             Self::Tabs,
             Self::TopBar,
             Self::Rail,
@@ -87,6 +90,7 @@ impl Page {
             Self::ClearData => paint::TRASH,
             Self::Passwords => paint::KEY,
             Self::Permissions => paint::LOCK,
+            Self::About => paint::INFO,
             Self::Tabs | Self::TopBar | Self::Rail => paint::PAGE,
         }
     }
@@ -94,7 +98,7 @@ impl Page {
     /// The script for a command of a page that only passes on what Chromium answers. They all know `list`.
     pub fn script(self, command: &str, values: &[String]) -> Option<Script> {
         match self {
-            Self::Settings | Self::History | Self::Tabs | Self::TopBar | Self::Rail => None,
+            Self::Settings | Self::History | Self::About | Self::Tabs | Self::TopBar | Self::Rail => None,
             Self::Bookmarks => bookmarks::script(command, values),
             Self::Downloads => downloads::script(command, values),
             Self::Extensions => extensions::script(command, values),
@@ -114,6 +118,7 @@ impl Page {
             Self::ClearData => include_str!("pages/clear-data.html"),
             Self::Passwords => include_str!("pages/passwords.html"),
             Self::Permissions => include_str!("pages/permissions.html"),
+            Self::About => include_str!("pages/about.html"),
             Self::Tabs => include_str!("pages/tabs.html"),
             Self::TopBar => include_str!("pages/top-bar.html"),
             Self::Rail => include_str!("pages/rail.html"),
@@ -302,6 +307,13 @@ pub fn add_scheme(registrar: Option<&mut SchemeRegistrar>) {
     }
 }
 
+fn about() -> String {
+    let chromium =
+        [sys::CHROME_VERSION_MAJOR, sys::CHROME_VERSION_MINOR, sys::CHROME_VERSION_BUILD, sys::CHROME_VERSION_PATCH];
+    let chromium = chromium.map(|part| part.to_string()).join(".");
+    Page::About.html().replace("{litura}", env!("CARGO_PKG_VERSION")).replace("{chromium}", &chromium)
+}
+
 pub fn serve() {
     register_scheme_handler_factory(Some(&SCHEME.into()), None, Some(&mut PageFactory::new()));
 }
@@ -324,12 +336,13 @@ wrap_scheme_handler_factory! {
                 post_task(ThreadId::UI, Some(&mut RunCommand::new(browser?.clone(), page, read(&body))));
                 return Some(StreamResourceHandler::new(204, String::new(), String::new(), None, None));
             }
-            let (kind, text) = match url.rsplit('/').next() {
-                Some("style.css") => ("text/css", include_str!("pages/style.css")),
-                Some("page.js") => ("text/javascript", include_str!("pages/page.js")),
-                Some("panel.css") => ("text/css", include_str!("pages/panel.css")),
-                Some("panel.js") => ("text/javascript", include_str!("pages/panel.js")),
-                _ => ("text/html", page.html()),
+            let (kind, text): (_, Cow<str>) = match url.rsplit('/').next() {
+                Some("style.css") => ("text/css", include_str!("pages/style.css").into()),
+                Some("page.js") => ("text/javascript", include_str!("pages/page.js").into()),
+                Some("panel.css") => ("text/css", include_str!("pages/panel.css").into()),
+                Some("panel.js") => ("text/javascript", include_str!("pages/panel.js").into()),
+                _ if page == Page::About => ("text/html", about().into()),
+                _ => ("text/html", page.html().into()),
             };
             // CEF copies the data.
             let text = stream_reader_create_for_data(text.as_ptr().cast_mut(), text.len())?;

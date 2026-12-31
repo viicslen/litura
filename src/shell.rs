@@ -34,6 +34,7 @@ use std::{
 mod find;
 mod groups;
 mod lift;
+mod main_menu;
 mod question;
 mod rail;
 mod site;
@@ -46,6 +47,7 @@ pub use find::found as matches_found;
 use find::{FindCard, Search};
 use groups::{Editor, Header};
 use lift::Lift;
+use main_menu::MainMenu;
 use question::QuestionCard;
 use site::SiteCard;
 use tab_list::TabList;
@@ -119,7 +121,10 @@ const VK_TAB: i32 = 0x09;
 const VK_RETURN: i32 = 0x0D;
 const VK_ESCAPE: i32 = 0x1B;
 const VK_LEFT: i32 = 0x25;
+const VK_UP: i32 = 0x26;
 const VK_RIGHT: i32 = 0x27;
+const VK_DOWN: i32 = 0x28;
+const VK_DELETE: i32 = 0x2E;
 const VK_PAGE_UP: i32 = 0x21;
 const VK_PAGE_DOWN: i32 = 0x22;
 const VK_NUMPAD0: i32 = 0x60;
@@ -227,6 +232,11 @@ enum Action {
     ToggleSite,
     CheckSite,
     ResetPermission(usize),
+    ToggleMenu,
+    CheckMenu,
+    Menu(main_menu::Pick),
+    /// The pointer came to this item of the menu.
+    MenuHovered(usize),
     AskBadges,
     CheckPopup,
     ClosePopup,
@@ -256,7 +266,10 @@ enum Action {
     TilePlace(usize),
     TileEdge(usize),
     ReopenTab,
+    /// Its place among the closed tabs.
+    ReopenClosed(usize),
     PrivateWindow,
+    Exit,
     /// Moves the focused pinned extension or web app, or else the active tab.
     Move(isize),
     DropOn {
@@ -282,6 +295,7 @@ enum Action {
     /// In or out by one step, or back to normal.
     Zoom(i8),
     Print,
+    SavePage,
     DevTools,
     /// Accepts, refuses, or silences the page.
     AnswerQuestion(Option<bool>),
@@ -297,7 +311,7 @@ const SHIFT: u8 = 1;
 const CTRL: u8 = 2;
 const ALT: u8 = 4;
 
-const SHORTCUTS: [(i32, u8, Action); 33] = [
+const SHORTCUTS: [(i32, u8, Action); 34] = [
     (b'T' as i32, CTRL, Action::PromptTab),
     (b'W' as i32, CTRL, Action::CloseActiveTab),
     (b'L' as i32, CTRL, Action::EditAddress),
@@ -307,6 +321,7 @@ const SHORTCUTS: [(i32, u8, Action); 33] = [
     (b'D' as i32, CTRL, Action::ToggleBookmark),
     (b'O' as i32, CTRL | SHIFT, Action::OpenPage(pages::Page::Bookmarks)),
     (VK_COMMA, CTRL, Action::OpenPage(pages::Page::Settings)),
+    (VK_DELETE, CTRL | SHIFT, Action::OpenPage(pages::Page::ClearData)),
     (VK_F5, 0, Action::Reload),
     (VK_TAB, CTRL, Action::NextTab),
     (VK_TAB, CTRL | SHIFT, Action::PreviousTab),
@@ -755,6 +770,7 @@ struct Ui {
     question: QuestionCard,
     find: FindCard,
     site: SiteCard,
+    main_menu: MainMenu,
     /// Holds the tiles of all tabs, side by side.
     pages: Panel,
     /// Of the sheet that the top bar and the page share.
@@ -896,6 +912,7 @@ struct Shell {
     /// Whether the card with the permissions of the active tab's site is open.
     show_site: bool,
     site_open: Motion,
+    menu: main_menu::Menu,
     /// In the top bar, except those that are turned off. Name and icon are saved too, so they show before Chromium answers.
     pinned_extensions: Vec<Extension>,
     /// The short texts on the icons of extensions, by id.
@@ -1036,6 +1053,7 @@ impl Shell {
             || self.show_downloads
             || self.show_extensions
             || self.show_site
+            || self.menu.shown
             || self.popup.is_some()
             || uses_address(self, ui)
     }
@@ -1376,6 +1394,11 @@ impl Page {
         shows(&self.view, browser)
     }
 
+    fn zoom_percent(&self) -> i32 {
+        // Chromium counts in steps of 20%.
+        self.host().map_or(100, |host| (100.0 * 1.2f64.powf(host.zoom_level())).round() as i32)
+    }
+
     fn is_own(&self, page: pages::Page) -> bool {
         pages::Page::at(&self.url) == Some(page)
     }
@@ -1577,8 +1600,13 @@ fn restore_tabs() {
     }
 }
 
-fn reopen_tab() {
-    let Some((index, saved)) = update(|shell| shell.closed.pop()) else { return };
+/// The last closed tab, or the one with this place among them.
+fn reopen_tab(place: Option<usize>) {
+    let closed = update(|shell| {
+        let place = place.or(shell.closed.len().checked_sub(1))?;
+        (place < shell.closed.len()).then(|| shell.closed.remove(place))
+    });
+    let Some((index, saved)) = closed else { return };
     let index = index.min(SHELL.with_borrow(|shell| shell.tabs.len()));
     if let Some(id) = add_waiting_tab(&saved, None, index) {
         select_tab(id);
@@ -2013,6 +2041,7 @@ fn full_screen_changed() {
         shell.show_downloads = false;
         shell.show_extensions = false;
         shell.show_site = false;
+        shell.menu = main_menu::Menu::default();
         shell.bare = shell.full_screen || shell.filling.is_some();
         shell.bare
     });
@@ -3222,7 +3251,9 @@ fn run(action: Action) {
         render();
     }
     match action {
-        Action::ReopenTab => reopen_tab(),
+        Action::ReopenTab => reopen_tab(None),
+        Action::ReopenClosed(place) => reopen_tab(Some(place)),
+        Action::Exit => SHELL.with_borrow(|shell| shell.ui.clone()).iter().for_each(|ui| ui.window.close()),
         Action::PrivateWindow => private::open_window(),
         Action::Move(step) if top_bar::step_pin(step) || rail::step(step) => {}
         Action::Move(step) => groups::move_active(step),
@@ -3267,6 +3298,13 @@ fn run(action: Action) {
         Action::CloseFind => find::close(true),
         Action::Zoom(step) => zoom(step),
         Action::Print => focused_page().and_then(|page| page.host()).iter().for_each(|host| host.print()),
+        Action::SavePage => {
+            if let Some(page) = focused_page().filter(|page| address::is_web(&page.url))
+                && let Some(browser) = page.view.browser()
+            {
+                downloads::save_as(&browser, &page.url);
+            }
+        }
         Action::DevTools => {
             if let Some(browser) = focused_page().and_then(|page| page.view.browser()) {
                 inspect(&browser, None);
@@ -3368,6 +3406,10 @@ fn run(action: Action) {
         Action::ToggleSite => site::toggle(),
         Action::CheckSite => site::check(),
         Action::ResetPermission(index) => site::reset(index),
+        Action::ToggleMenu => main_menu::toggle(),
+        Action::CheckMenu => main_menu::check(),
+        Action::Menu(pick) => main_menu::pick(pick),
+        Action::MenuHovered(index) => main_menu::hovered(index),
         Action::AskBadges => ask_pinned_badges(),
         Action::CheckPopup => {
             let left = SHELL.with_borrow(|shell| {
@@ -3388,13 +3430,15 @@ fn run(action: Action) {
         Action::SendHistory => send_history(),
         Action::TakeFocusBack => {
             let editing = snapshot().filter(|(shell, ui)| top_bar::is_edited(shell, ui)).map(|(_, ui)| ui);
-            let (listed, site, popup) = SHELL.with_borrow(|shell| {
-                (shell.show_extensions, shell.show_site, shell.popup.clone().filter(|_| shell.popup_open.target > 0.0))
+            let (listed, site, menu, popup) = SHELL.with_borrow(|shell| {
+                let popup = shell.popup.clone().filter(|_| shell.popup_open.target > 0.0);
+                (shell.show_extensions, shell.show_site, shell.menu.shown, popup)
             });
             match popup {
                 Some(popup) => popup.view.request_focus(),
                 None if listed => focus_extensions(),
                 None if site => site::focus(),
+                None if menu => main_menu::focus(),
                 None => focus_page(),
             }
             editing.iter().for_each(top_bar::refocus);
@@ -3513,6 +3557,8 @@ fn frame() {
             | shell.downloads_open.step(share)
             | shell.extensions_open.step(share)
             | shell.site_open.step(share)
+            | shell.menu.open.step(share)
+            | shell.menu.list_open.step(share)
             | shell.popup_open.step(share)
             | shell.request_open.step(share)
             | shell.question_open.step(share)
@@ -3637,6 +3683,7 @@ fn render() {
         shell.extensions_open.target = shell.show_extensions as u8 as f32;
         shell.show_site &= shell.site_url().is_some();
         shell.site_open.target = shell.show_site as u8 as f32;
+        shell.menu.aim();
         let request = shell.visible_request().cloned();
         let same = matches!((&request, &shell.shown_request), (Some(new), Some((old, _))) if new.is_same(old));
         if !same {
@@ -3764,6 +3811,7 @@ fn render() {
     }
     bookmarks::refresh(&shell.data_dir.join("Default"));
     ui.site.render(&shell, theme);
+    ui.main_menu.render(&shell, theme);
     ui.pin_tabs_pill.choose(shell.pinned.tabs);
     ui.pin_panel_pill.choose(shell.pinned.panel);
     let pin_tabs_name = CefString::from(if shell.pinned.tabs { "Unpin Tabs" } else { "Pin Tabs" });
@@ -4059,6 +4107,7 @@ fn place(shell: &Shell, ui: &Ui) {
     let list = Rect { x: right - CARD_WIDTH, y, width: CARD_WIDTH, height };
     ui.extension_card.place(theme, list, shell.extensions_open);
     ui.site.place(theme, bar.x + places.address, y, shell.site_open);
+    ui.main_menu.place(&shell.menu, theme, &window, bar.x + places.menu, y);
     let button = shell.popup_button().and_then(|index| places.pins.get(index));
     let right = bar.x + button.unwrap_or(&places.extensions);
     // A hidden top bar lies outside the window, and its buttons with it.
@@ -4477,6 +4526,7 @@ fn build(window: &Window) -> Ui {
     let extension_card = Card::new(window, &extension_list, true);
 
     let site = SiteCard::new(window);
+    let main_menu = MainMenu::new(window);
 
     let popup_pages = panel(None);
     popup_pages.set_to_fill_layout();
@@ -4501,6 +4551,7 @@ fn build(window: &Window) -> Ui {
     ];
     pills.extend(group_editor.pills());
     pills.extend(site.pills());
+    pills.extend(main_menu.pills());
     pills.extend(question.pills().into_iter().chain(find.pills()));
     pills.extend(suggestion_rows.iter().map(|row| row.pill.clone()));
     pills.extend(extension_rows.iter().flat_map(|row| [row.pill.clone(), row.pin_pill.clone()]));
@@ -4519,6 +4570,7 @@ fn build(window: &Window) -> Ui {
     ];
     glyphs.extend(find.glyphs());
     glyphs.extend(site.glyphs());
+    glyphs.extend(main_menu.glyphs());
     glyphs.extend(extension_rows.iter().map(|row| (row.pin.clone(), paint::PIN)));
     glyphs.extend(download_rows.iter().map(|row| (row.remove.clone(), paint::CLOSE)));
 
@@ -4556,6 +4608,7 @@ fn build(window: &Window) -> Ui {
         popup_pages,
         popup_card,
         site,
+        main_menu,
         request_site,
         request_wish,
         request_answers: [block, allow],
@@ -4712,6 +4765,9 @@ wrap_button_delegate! {
             if matches!(self.action, Action::ResetPermission(_)) || self.action == manages {
                 later(Action::CheckSite, FOCUS_MS);
             }
+            if matches!(self.action, Action::Menu(_)) {
+                later(Action::CheckMenu, FOCUS_MS);
+            }
         }
     }
 
@@ -4740,6 +4796,9 @@ wrap_button_delegate! {
                 Action::NewTab | Action::PinTabs | Action::SidebarSpace | Action::NewGroup | Action::OpenTabMenu
             ) {
                 later(Action::CheckHover, HOVER_DELAY_MS);
+            }
+            if let (Action::Menu(main_menu::Pick::Item(index)), ButtonState::HOVERED) = (self.action, state) {
+                later(Action::MenuHovered(index), HOVER_DELAY_MS);
             }
             if self.action == Action::TabsEdge {
                 later(Action::CheckHover, 0);
@@ -4858,7 +4917,9 @@ wrap_window_delegate! {
             if leaves {
                 later(Action::ToggleSite, 0);
             }
-            (closes || edits || leaves) as _
+            let pressed = event.filter(|event| event.type_ == KeyEventType::RAWKEYDOWN);
+            let moves = pressed.is_some_and(|event| main_menu::key(event.windows_key_code));
+            (closes || edits || leaves || moves) as _
         }
 
         fn can_close(&self, _window: Option<&mut Window>) -> i32 {

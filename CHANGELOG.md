@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0](https://github.com/viicslen/litura/compare/v0.3.1...v0.4.0) (2026-12-31)
+
+
+### Features
+
+* open menus and drag in the top bar and the web apps ([#30](https://github.com/viicslen/litura/issues/30)) ([40a5d77](https://github.com/viicslen/litura/commit/40a5d77db541f0c0ea647cfe0fe6e3d99c92583f))
+
+
+### Bug Fixes
+
+* stop tab switches from focusing the page's first link ([#28](https://github.com/viicslen/litura/issues/28)) ([f240583](https://github.com/viicslen/litura/commit/f240583dc70c8bb32cca431dac3eef8ad71dd5d5))
+
 ## [0.3.1](https://github.com/viicslen/litura/compare/v0.3.0...v0.3.1) (2026-12-30)
 
 

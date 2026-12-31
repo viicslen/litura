@@ -60,8 +60,8 @@
   <button id="tiles" hidden></button>
   <span id="private" hidden>Private</span>
   <div id="extension-buttons"><div id="pins"></div><button id="extensions" title="Extensions"></button></div>
-  <button id="settings" title="Settings"></button>
   <button id="downloads" title="Downloads" hidden></button>
+  <button id="main-menu" title="Menu"></button>
   <div id="room"></div>
 </div>
 <script src="/page.js"></script>
@@ -116,7 +116,7 @@
   const tellPlaces = () => {
     const end = element => Math.round(element.getBoundingClientRect().right);
     const { left, width } = get('field').getBoundingClientRect();
-    const places = [Math.round(left), Math.round(width), end(get('downloads')), end(get('extensions')), ...[...pins.children].map(end)];
+    const places = [Math.round(left), Math.round(width), end(get('downloads')), end(get('extensions')), end(get('main-menu')), ...[...pins.children].map(end)];
     if (String(places) === placed) return;
     placed = String(places);
     send('places', ...places);
@@ -124,7 +124,8 @@
 
   window.glyphs = all => {
     paths = all;
-    ['back', 'forward', 'reload', 'extensions', 'settings', 'downloads'].forEach(id => drawGlyph(get(id), id));
+    ['back', 'forward', 'reload', 'extensions', 'downloads'].forEach(id => drawGlyph(get(id), id));
+    drawGlyph(get('main-menu'), 'menu');
   };
   // The shell sends everything again once the page has its icons.
   window.show = state => paths && afterDrag(() => {
@@ -161,7 +162,7 @@
     arrange(pins, shown);
     slots.forEach((slot, id) => shown.includes(slot) || slots.delete(id));
     choose(get('extensions'), state.extensionsOpen);
-    choose(get('settings'), state.settingsOpen);
+    choose(get('main-menu'), state.menuOpen);
     get('downloads').hidden = !state.downloads;
     choose(get('downloads'), state.downloadsOpen);
     get('room').hidden = !state.room;

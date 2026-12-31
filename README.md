@@ -35,6 +35,7 @@ Pages from your history come first, then searches from Google, DuckDuckGo, Brave
 </tr>
 </table>
 
+- **One menu for the rest.** The ⋮ button at the end of the top bar opens Litura's pages, private windows, zoom, printing and more. History lists the tabs you closed last, and Bookmarks lists saved pages.
 - **Web apps in a side panel.** Claude, ChatGPT, Gemini and NixOS package search are there from the start, and you can add any site. Drag their icons to sort them, there or in the settings, and right-click one to open it in a tab or remove it. The panel sits beside the page or floats over it.
 - **Extensions.** Chrome extensions run, including ad blockers such as uBlock Origin Lite. The puzzle button in the top bar opens their popups. You can pin the ones you use most beside it, drag them into order and right-click one to unpin it. A pin shows the extension's badge, such as a count.
 - **Bookmarks.** The star saves a page, and suggestions show it first. You can import bookmarks from another browser.
@@ -79,6 +80,7 @@ Chromium's main pages are replaced by lighter ones. They show and change the sam
 | Clear Browsing Data | `litura://clear-data` |
 | Passwords | `litura://passwords` |
 | Site Permissions | `litura://permissions` |
+| About Litura | `litura://about` |
 
 ## Shortcuts
 
@@ -100,6 +102,7 @@ Chromium's main pages are replaced by lighter ones. They show and change the sam
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>O</kbd> | Bookmarks |
 | <kbd>Ctrl</kbd> <kbd>H</kbd> | Recent history |
 | <kbd>Ctrl</kbd> <kbd>J</kbd> | Downloads |
+| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Del</kbd> | Clear browsing data |
 | <kbd>Ctrl</kbd> <kbd>,</kbd> | Settings |
 | <kbd>Ctrl</kbd> <kbd>R</kbd> or <kbd>F5</kbd> | Reload |
 | <kbd>Alt</kbd> <kbd>←</kbd> / <kbd>Alt</kbd> <kbd>→</kbd> | Back or forward |
@@ -197,6 +200,7 @@ The interface is made of CEF's native views, except for the tab list, the top ba
 | [`src/shell.rs`](src/shell.rs) | The window: tabs, panels, address bar and shortcuts |
 | [`src/shell/tab_list.rs`](src/shell/tab_list.rs) | The tab list and its menus |
 | [`src/shell/top_bar.rs`](src/shell/top_bar.rs), [`src/shell/rail.rs`](src/shell/rail.rs) | The top bar and the web apps on the right |
+| [`src/shell/main_menu.rs`](src/shell/main_menu.rs) | The menu and its lists |
 | [`src/pages.rs`](src/pages.rs), [`src/pages/`](src/pages) | The browser's own pages |
 | [`src/internal.rs`](src/internal.rs) | Asks Chromium for what only it knows |
 | [`src/settings.rs`](src/settings.rs) | Every setting and its default |

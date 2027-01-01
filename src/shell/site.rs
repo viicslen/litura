@@ -55,7 +55,8 @@ impl SiteCard {
         let manage = line(Action::OpenPage(pages::Page::Permissions), "Manage Site Permissions");
         manage.set_focusable(1);
         let manage_pill = Rc::new(Pill::new(panel(None), View::from(&manage), &[&manage], (GAP / 2, 1), RADIUS));
-        let list = panel_create(Some(&mut CardList::new(Action::CheckSite))).expect("CEF could not create a list");
+        let list = panel_create(Some(&mut CardList::new(windows::current(), Action::CheckSite)))
+            .expect("CEF could not create a list");
         list.set_focusable(1);
         let mut parts = vec![(View::from(&title), 0)];
         parts.extend(rows.iter().map(|row| (View::from(&row.view), 0)));

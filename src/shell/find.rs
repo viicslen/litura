@@ -25,7 +25,8 @@ pub struct Search {
 
 impl FindCard {
     pub fn new(window: &Window) -> Self {
-        let field = textfield_create(Some(&mut FindField::new())).expect("CEF could not create a field");
+        let field =
+            textfield_create(Some(&mut FindField::new(windows::current()))).expect("CEF could not create a field");
         field.set_accessible_name(Some(&"Find in Page".into()));
         field.set_placeholder_text(Some(&"Find in Page".into()));
         field.set_insets(Some(&Insets { left: 14, right: 14, ..Default::default() }));
@@ -144,6 +145,7 @@ pub fn step(forward: bool) {
 }
 
 pub fn found(browser: &Browser, count: i32, current: i32) {
+    let _window = windows::enter_of(browser.identifier());
     let changed = update(|shell| {
         let search = shell.search.as_mut().filter(|search| search.browser.identifier() == browser.identifier())?;
         search.count = count;
@@ -157,7 +159,9 @@ pub fn found(browser: &Browser, count: i32, current: i32) {
 }
 
 wrap_textfield_delegate! {
-    struct FindField {}
+    struct FindField {
+        window: u32,
+    }
 
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
@@ -165,25 +169,25 @@ wrap_textfield_delegate! {
         }
 
         fn on_focus(&self, _view: Option<&mut View>) {
-            later(Action::Render, 0);
+            later_in(self.window, Action::Render, 0);
         }
 
         fn on_blur(&self, _view: Option<&mut View>) {
-            later(Action::Render, 0);
+            later_in(self.window, Action::Render, 0);
         }
     }
 
     impl TextfieldDelegate {
         fn on_after_user_action(&self, _textfield: Option<&mut Textfield>) {
-            later(Action::FindEdited, 0);
+            later_in(self.window, Action::FindEdited, 0);
         }
 
         fn on_key_event(&self, _textfield: Option<&mut Textfield>, event: Option<&KeyEvent>) -> i32 {
             let Some(event) = event.filter(|event| event.type_ == KeyEventType::RAWKEYDOWN) else { return 0 };
             let shift = event.modifiers & sys::cef_event_flags_t::EVENTFLAG_SHIFT_DOWN.0 != 0;
             match event.windows_key_code {
-                VK_RETURN => later(Action::Find(!shift), 0),
-                VK_ESCAPE => later(Action::CloseFind, 0),
+                VK_RETURN => later_in(self.window, Action::Find(!shift), 0),
+                VK_ESCAPE => later_in(self.window, Action::CloseFind, 0),
                 _ => return 0,
             }
             1

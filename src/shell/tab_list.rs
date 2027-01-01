@@ -249,7 +249,7 @@ pub fn menu(entries: &[(&str, Action, bool)], submenu: Option<Submenu>) -> Optio
     let more = submenu.iter().flat_map(|submenu| &submenu.entries).map(|(_, action)| *action);
     let actions: Vec<Action> = entries.iter().map(|(_, action, _)| *action).chain(more).collect();
     let (first_more, own_id) = (FIRST_ENTRY + entries.len() as i32, FIRST_ENTRY + actions.len() as i32);
-    let menu = menu_model_create(Some(&mut ListMenu::new(actions)))?;
+    let menu = menu_model_create(Some(&mut ListMenu::new(windows::current(), actions)))?;
     for ((label, _, enabled), id) in entries.iter().zip(FIRST_ENTRY..) {
         menu.add_item(id, Some(&(*label).into()));
         menu.set_enabled(id, *enabled as _);
@@ -265,17 +265,19 @@ pub fn menu(entries: &[(&str, Action, bool)], submenu: Option<Submenu>) -> Optio
 
 wrap_menu_model_delegate! {
     struct ListMenu {
+        window: u32,
         actions: Vec<Action>,
     }
 
     impl MenuModelDelegate {
         fn execute_command(&self, _menu: Option<&mut MenuModel>, command_id: i32, _event_flags: EventFlags) {
             if let Some(action) = self.actions.get((command_id - FIRST_ENTRY) as usize) {
-                later(*action, 0);
+                later_in(self.window, *action, 0);
             }
         }
 
         fn menu_closed(&self, _menu: Option<&mut MenuModel>) {
+            let Some(_window) = windows::enter(self.window) else { return };
             update(|shell| shell.hold_until = Some(Instant::now() + Duration::from_millis(HOLD_MS as u64)));
             later(Action::CheckHover, HOLD_MS + HOVER_DELAY_MS);
             later(Action::TabMenuClosed, HOVER_DELAY_MS);

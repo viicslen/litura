@@ -143,6 +143,7 @@ impl Shell {
 
 /// The tab of a page that shows beside the active one.
 pub fn tab_beside(browser: &Browser) -> Option<u32> {
+    let _window = windows::enter_of(browser.identifier());
     SHELL.with_borrow(|shell| {
         let tab = shell.shown_tabs().into_iter().find(|tab| tab.page.shows(browser))?;
         (shell.active != Some(tab.id)).then_some(tab.id)
@@ -150,6 +151,7 @@ pub fn tab_beside(browser: &Browser) -> Option<u32> {
 }
 
 pub fn page_focused(browser: &Browser) {
+    let _window = windows::enter_of(browser.identifier());
     if let Some((_, ui)) = snapshot() {
         // Otherwise Tab would stop at this panel too, see `free_focus`.
         ui.pages.set_focusable(0);

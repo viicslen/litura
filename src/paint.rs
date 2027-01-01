@@ -27,6 +27,7 @@ pub const MENU: Glyph = &[
 ];
 /// A magnifying glass with a plus.
 pub const ZOOM: Glyph = &[SEARCH[0], SEARCH[1], &[(7., 5.2), (7., 8.8)], &[(5.2, 7.), (8.8, 7.)]];
+pub const WINDOW: Glyph = &[&[(2.5, 3.), (13.5, 3.), (13.5, 13.), (2.5, 13.), (2.5, 3.)], &[(2.5, 6.), (13.5, 6.)]];
 pub const MINUS: Glyph = &[&[(3., 8.), (13., 8.)]];
 pub const FULL_SCREEN: Glyph = &[
     &[(3., 6.), (3., 3.), (6., 3.)],

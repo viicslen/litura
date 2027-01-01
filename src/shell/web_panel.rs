@@ -16,12 +16,12 @@ impl WebPanel {
     pub fn new(window: &Window, page: pages::Page) -> Self {
         let background_color = theme(&Panel::from(window)).frame;
         let view = browser_view_create(
-            Some(&mut PanelClient::new(page)),
+            Some(&mut PanelClient::new(windows::current(), page)),
             Some(&page.url().into()),
             Some(&BrowserSettings { background_color, ..Default::default() }),
             None,
             None,
-            Some(&mut PanelView::new(page)),
+            Some(&mut PanelView::new(windows::current(), page)),
         );
         Self(view.expect("CEF could not create a part of the interface"))
     }
@@ -114,6 +114,7 @@ pub fn run(browser: &Browser, page: pages::Page, command: &[String]) {
 
 wrap_browser_view_delegate! {
     struct PanelView {
+        window: u32,
         page: pages::Page,
     }
 
@@ -125,13 +126,13 @@ wrap_browser_view_delegate! {
 
         fn on_focus(&self, _view: Option<&mut View>) {
             if self.page == pages::Page::TopBar {
-                later(Action::Render, 0);
+                later_in(self.window, Action::Render, 0);
             }
         }
 
         fn on_blur(&self, _view: Option<&mut View>) {
             if self.page == pages::Page::TopBar {
-                later(Action::Render, 0);
+                later_in(self.window, Action::Render, 0);
             }
         }
     }
@@ -145,6 +146,7 @@ wrap_browser_view_delegate! {
 
 wrap_client! {
     struct PanelClient {
+        window: u32,
         page: pages::Page,
     }
 
@@ -153,7 +155,7 @@ wrap_client! {
             Some(PanelLifeSpan::new())
         }
         fn request_handler(&self) -> Option<RequestHandler> {
-            Some(PanelRequests::new(self.page))
+            Some(PanelRequests::new(self.window, self.page))
         }
         fn focus_handler(&self) -> Option<FocusHandler> {
             Some(PanelFocus::new(self.page))
@@ -179,6 +181,7 @@ wrap_life_span_handler! {
 
 wrap_request_handler! {
     struct PanelRequests {
+        window: u32,
         page: pages::Page,
     }
 
@@ -190,6 +193,7 @@ wrap_request_handler! {
             _error_code: i32,
             _error_string: Option<&CefString>,
         ) {
+            let Some(_window) = windows::enter(self.window) else { return };
             update(|shell| {
                 shell.held.take_if(|held| *held == self.page);
                 shell.list_hovered &= self.page != pages::Page::Tabs;

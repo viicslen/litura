@@ -42,6 +42,7 @@ mod tab_list;
 mod tiles;
 mod top_bar;
 mod web_panel;
+mod windows;
 
 pub use find::found as matches_found;
 use find::{FindCard, Search};
@@ -54,7 +55,10 @@ use tab_list::TabList;
 use tiles::{Tile, TileViews};
 pub use tiles::{can_tile, open_tile, page_focused, tab_beside};
 use web_panel::WebPanel;
+pub use windows::{current as current_window, enter as enter_window, enter_of as enter_window_of};
 
+/// The switch that opens a window in the running browser.
+pub const NEW_WINDOW: &str = "new-window";
 pub const BLANK: &str = "about:blank";
 pub const ERROR_PAGE: &str = "data:text/html;charset=utf-8,";
 
@@ -202,6 +206,8 @@ enum Action {
     AddressFocused,
     ToggleApp(u32),
     AddApp,
+    /// Another window changed the list.
+    AdoptApps,
     ReloadApp,
     OpenAppMenu,
     OpenAppInTab(u32),
@@ -243,6 +249,7 @@ enum Action {
     ToggleBookmark,
     OpenPage(pages::Page),
     TakeFocusBack,
+    FocusLate,
     SendHistory,
     Choose(Choice),
     OpenChromePage(&'static str),
@@ -258,6 +265,8 @@ enum Action {
     Uncover,
     Frame,
     Render,
+    /// Also in the other windows.
+    RenderAll,
     RenderGathered,
     SidebarSpace,
     TabsEdge,
@@ -268,6 +277,7 @@ enum Action {
     ReopenTab,
     /// Its place among the closed tabs.
     ReopenClosed(usize),
+    NewWindow,
     PrivateWindow,
     Exit,
     /// Moves the focused pinned extension or web app, or else the active tab.
@@ -311,7 +321,7 @@ const SHIFT: u8 = 1;
 const CTRL: u8 = 2;
 const ALT: u8 = 4;
 
-const SHORTCUTS: [(i32, u8, Action); 34] = [
+const SHORTCUTS: [(i32, u8, Action); 35] = [
     (b'T' as i32, CTRL, Action::PromptTab),
     (b'W' as i32, CTRL, Action::CloseActiveTab),
     (b'L' as i32, CTRL, Action::EditAddress),
@@ -328,6 +338,7 @@ const SHORTCUTS: [(i32, u8, Action); 34] = [
     (VK_LEFT, ALT, Action::Back),
     (VK_RIGHT, ALT, Action::Forward),
     (b'T' as i32, CTRL | SHIFT, Action::ReopenTab),
+    (b'N' as i32, CTRL, Action::NewWindow),
     (b'N' as i32, CTRL | SHIFT, Action::PrivateWindow),
     (b'T' as i32, ALT | SHIFT, Action::TileActiveTab),
     (b'S' as i32, ALT | SHIFT, Action::TurnTiles),
@@ -585,7 +596,8 @@ impl Grip {
         ruler.set_text(Some(&dots));
         let dot_width = ruler.preferred_size().width as f32 / Self::DOTS as f32;
 
-        let field = textfield_create(Some(&mut GripField::new(action))).expect("CEF could not create a grip");
+        let field = textfield_create(Some(&mut GripField::new(windows::current(), action)))
+            .expect("CEF could not create a grip");
         field.set_accessible_name(Some(&CefString::from(name)));
         field.set_focusable(0);
         field.set_font_list(Some(&font));
@@ -818,7 +830,7 @@ struct Ui {
     extension_card: Card,
     popup_pages: Panel,
     popup_card: Card,
-    /// The one page that can show what `address::needs_chrome`. It stays when its tab closes.
+    /// The one page of the window that can show what `address::needs_chrome`. It stays when its tab closes.
     chrome: BrowserView,
     chrome_tile: Tile,
     request_site: LabelButton,
@@ -849,6 +861,10 @@ struct Pinned {
 
 #[derive(Clone, Default)]
 struct Shell {
+    /// 0 until there is a window.
+    window: u32,
+    /// The page gets the focus once the user is back in the window.
+    focus_late: bool,
     ui: Option<Ui>,
     data_dir: PathBuf,
     tabs: Vec<Tab>,
@@ -978,6 +994,7 @@ struct Shell {
 }
 
 thread_local! {
+    /// Of the window that is being worked on, see `windows`.
     static SHELL: RefCell<Shell> = RefCell::default();
 }
 
@@ -1092,6 +1109,10 @@ impl Shell {
         downloads
     }
 
+    fn has_download(&self, id: downloads::Id) -> bool {
+        self.downloads.iter().any(|download| download.id == id)
+    }
+
     /// The oldest request of a page that is visible.
     fn visible_request(&self) -> Option<&Request> {
         let visible = self.visible_browsers();
@@ -1144,10 +1165,12 @@ impl Shell {
         })
     }
 
-    fn save_session(&self) {
-        if let Err(error) = session::save(&self.data_dir.join("session"), &self.session()) {
-            eprintln!("Could not save the open tabs: {error}");
-        }
+    fn owns(&self, browser: i32) -> bool {
+        let parts = self.ui.iter().flat_map(|ui| [&ui.chrome, &ui.top_bar.0, &ui.tab_list.page.0, &ui.rail_page.0]);
+        let apps = self.apps.iter().filter_map(|app| app.page.as_ref());
+        let pages = self.tabs.iter().map(|tab| &tab.page).chain(apps).chain(&self.popup).map(|page| &page.view);
+        let mut views = parts.chain(pages).chain(self.parked.iter().map(|(_, _, view)| view));
+        views.any(|view| view.browser().is_some_and(|own| own.identifier() == browser))
     }
 
     fn pills(&self) -> Vec<Rc<Pill>> {
@@ -1278,6 +1301,13 @@ impl Shell {
         if let Err(error) = fs::write(self.data_dir.join("pinned"), names) {
             eprintln!("Could not save the layout: {error}");
         }
+        windows::share(|other| {
+            let differs = other.pinned_extensions != self.pinned_extensions;
+            if differs {
+                other.pinned_extensions = self.pinned_extensions.clone();
+            }
+            differs
+        });
     }
 
     /// The extensions in the top bar, in the order of their buttons.
@@ -1326,6 +1356,7 @@ impl Shell {
         if let Err(error) = apps::save(&self.data_dir.join("apps"), &list) {
             eprintln!("Could not save the app list: {error}");
         }
+        windows::later_in_others(Action::AdoptApps);
     }
 
     fn save_settings(&self) {
@@ -1449,15 +1480,22 @@ impl Icon {
     }
 }
 
-/// The tabs of the last session need their containers from the start.
-pub fn open_window(data_dir: PathBuf, urls: Vec<String>) {
-    let saved = if settings::current().restore { session::load(&data_dir.join("session")).tabs } else { Vec::new() };
-    let mut containers: Vec<u32> = saved.iter().filter_map(|tab| tab.container).collect();
+/// Opens the windows of the last session, or a new one. Their tabs need their containers from the start.
+pub fn open_windows(data_dir: PathBuf, urls: Vec<String>) {
+    let mut sessions = if settings::current().restore { session::load(&data_dir.join("session")) } else { Vec::new() };
+    let last = sessions.pop().unwrap_or_default();
+    let tabs = sessions.iter().chain([&last]).flat_map(|session| &session.tabs);
+    let mut containers: Vec<u32> = tabs.filter_map(|tab| tab.container).collect();
     containers.sort();
     containers.dedup();
     containers::open_all(containers, move || {
-        window_create_top_level(Some(&mut ShellWindow::new(data_dir, urls)));
+        sessions.into_iter().for_each(|session| windows::open(data_dir.clone(), Vec::new(), session));
+        windows::open(data_dir, urls, last);
     });
+}
+
+pub fn open_new_window(urls: Vec<String>) {
+    windows::open(data_dir(), urls, Session::default());
 }
 
 /// Another start of the program passed these on.
@@ -1485,8 +1523,12 @@ pub fn open_tab(url: &str, container: Option<u32>, foreground: bool) {
     let container = container.filter(|_| !pages::has_scheme(url));
     match container {
         Some(id) if containers::context(id).is_none() => {
-            let url = url.to_owned();
-            containers::open(id, move || open_tab(&url, Some(id), foreground));
+            let (url, window) = (url.to_owned(), windows::current());
+            containers::open(id, move || {
+                if let Some(_window) = windows::enter(window) {
+                    open_tab(&url, Some(id), foreground);
+                }
+            });
         }
         _ => {
             if let Some(view) = handlers::create_view(url, RuntimeStyle::ALLOY, container) {
@@ -1502,46 +1544,67 @@ fn load_chrome(view: &BrowserView, url: &str) {
     }
 }
 
-pub fn chrome_browser() -> Option<Browser> {
+fn chrome_browser() -> Option<Browser> {
     SHELL.with_borrow(|shell| shell.ui.as_ref().map(|ui| ui.chrome.clone()))?.browser()
 }
 
+/// Enters the window whose hidden page answers the questions of `internal`: the oldest one.
+fn enter_answering() -> Option<windows::Entered> {
+    windows::enter(*windows::ids().first()?)
+}
+
+pub fn answering_browser() -> Option<Browser> {
+    let _window = enter_answering()?;
+    chrome_browser()
+}
+
+/// What the user has open in the page that answers.
+pub fn answering_tab_url() -> Option<String> {
+    let _window = enter_answering()?;
+    chrome_tab_url()
+}
+
 pub fn is_hidden_chrome(browser: &Browser) -> bool {
+    let _window = windows::enter_of(browser.identifier());
     is_chrome_browser(browser) && !SHELL.with_borrow(|shell| shell.shown_tabs().iter().any(|tab| tab.page.is_chrome()))
 }
 
-pub fn is_chrome_browser(browser: &Browser) -> bool {
+fn is_chrome_browser(browser: &Browser) -> bool {
     chrome_browser().is_some_and(|own| own.identifier() == browser.identifier())
 }
 
 /// Whether it's Chromium's page while no tab shows it. Nothing in the window depends on it then.
 pub fn is_unlisted_chrome(browser: &Browser) -> bool {
+    let _window = windows::enter_of(browser.identifier());
     is_chrome_browser(browser) && chrome_tab_url().is_none()
 }
 
-pub fn take_focus_back() {
+pub fn take_focus_back(browser: &Browser) {
+    let _window = windows::enter_of(browser.identifier());
     later(Action::TakeFocusBack, 0);
 }
 
 /// Frees the memory of the hidden page once no page of our own needs it.
 pub fn rest_chrome() {
-    let Some((shell, ui)) = snapshot() else { return };
-    let needed = |tab: &Tab| tab.page.is_chrome() || pages::Page::at(&tab.page.url).is_some();
-    if internal::is_done()
-        && !shell.tabs.iter().any(needed)
-        && let Some(browser) = ui.chrome.browser()
-    {
+    if !internal::is_done() {
+        return;
+    }
+    let mut needed = answering_tab_url().is_some();
+    windows::each(|| {
+        needed |= SHELL.with_borrow(|shell| shell.tabs.iter().any(|tab| pages::Page::at(&tab.page.url).is_some()));
+    });
+    if let Some(browser) = answering_browser().filter(|_| !needed) {
         internal::load(&browser, BLANK);
     }
 }
 
 /// What the user has open in Chromium's own kind of page.
-pub fn chrome_tab_url() -> Option<String> {
+fn chrome_tab_url() -> Option<String> {
     SHELL.with_borrow(|shell| shell.tabs.iter().find(|tab| tab.page.is_chrome()).map(|tab| tab.page.url.clone()))
 }
 
 pub fn open_tab_later(url: String) {
-    post_task(ThreadId::UI, Some(&mut OpenTab::new(url)));
+    post_task(ThreadId::UI, Some(&mut OpenTab::new(windows::current(), url)));
 }
 
 pub fn add_tab(view: BrowserView, url: String, container: Option<u32>, foreground: bool) {
@@ -1568,12 +1631,9 @@ fn add_waiting_tab(saved: &Saved, icon: Option<Icon>, index: usize) -> Option<u3
     Some(id)
 }
 
-fn restore_tabs() {
+fn restore_tabs(session: Session) {
     let Some((shell, _)) = snapshot() else { return };
-    if !settings::current().restore {
-        return;
-    }
-    let Session { groups, collapsed_sites, tabs: mut saved } = session::load(&shell.data_dir.join("session"));
+    let Session { groups, collapsed_sites, tabs: mut saved } = session;
     saved.retain(|tab| tab.container.is_none_or(|id| containers::context(id).is_some()));
     // New ids, because apps already have some of the saved ones.
     let ids: HashMap<u32, u32> = groups.iter().map(|group| (group.id, update(Shell::next_id))).collect();
@@ -1676,6 +1736,9 @@ fn select_tab(id: u32) {
     let Some(tab) = shell.active_tab() else {
         return;
     };
+    if focuses_late() {
+        return;
+    }
     if tab.page.url == BLANK {
         top_bar::focus_address(&ui);
     } else {
@@ -1802,9 +1865,11 @@ fn drop_tab(id: u32) {
 }
 
 fn delete_container(id: u32, keeps_container: bool) {
-    let Some((shell, _)) = snapshot() else { return };
-    shell.tabs.iter().filter(|tab| tab.container == Some(id)).for_each(|tab| drop_tab(tab.id));
-    update(|shell| shell.closed.retain(|(_, saved)| saved.container != Some(id)));
+    windows::each(|| {
+        let Some((shell, _)) = snapshot() else { return };
+        shell.tabs.iter().filter(|tab| tab.container == Some(id)).for_each(|tab| drop_tab(tab.id));
+        update(|shell| shell.closed.retain(|(_, saved)| saved.container != Some(id)));
+    });
     containers::delete(id, keeps_container);
 }
 
@@ -1839,6 +1904,7 @@ fn drop_parked() {
 
 /// Returns whether the shell removes the page itself, instead of CEF closing the window.
 pub fn page_closing(browser: &Browser) -> bool {
+    let _window = windows::enter_of(browser.identifier());
     let drop = SHELL.with_borrow(|shell| {
         let shows = |app: &&WebApp| app.page.as_ref().is_some_and(|page| page.shows(browser));
         if let Some(app) = shell.apps.iter().find(shows) {
@@ -1855,6 +1921,7 @@ pub fn page_closing(browser: &Browser) -> bool {
 
 /// Its requests end when a page closes or another one loads in its place.
 pub fn page_left(browser: &Browser) {
+    let _window = windows::enter_of(browser.identifier());
     questions::page_left(browser.identifier());
     saving::page_left(browser);
     let id = browser.identifier();
@@ -1876,10 +1943,12 @@ pub fn page_left(browser: &Browser) {
 pub fn page_closed(browser: &Browser) {
     page_left(browser);
     saving::page_closed(browser);
-    update(|shell| shell.requests.retain(|request| request.browser != browser.identifier()));
+    // Its tab is gone by now, so nothing says which window it was in.
+    windows::each(|| update(|shell| shell.requests.retain(|request| request.browser != browser.identifier())));
 }
 
 pub fn page_sound(browser: &Browser, frame: String, on: bool) {
+    let _window = windows::enter_of(browser.identifier());
     update(|shell| {
         if let Some(page) = shell.page_mut(browser) {
             page.sounds.retain(|other| *other != frame);
@@ -1943,6 +2012,7 @@ pub fn copy(text: &str) {
 /// Returns whether the shell can show the question.
 pub fn ask_question(question: Question) -> bool {
     let id = question.browser;
+    let _window = windows::enter_of(id);
     let shows = |page: &Page| page.view.browser().is_some_and(|own| own.identifier() == id);
     let place = SHELL.with_borrow(|shell| {
         let shown = shell.shown_ids();
@@ -1965,6 +2035,7 @@ pub fn ask_question(question: Question) -> bool {
 }
 
 pub fn drop_dialogs(browser: &Browser) {
+    let _window = windows::enter_of(browser.identifier());
     update(|shell| {
         shell.questions.retain(|question| question.browser != browser.identifier() || !question.is_dialog());
     });
@@ -1986,6 +2057,9 @@ fn answer_question(answer: Option<bool>) {
         Some(answered)
     });
     let Some(answered) = answered else { return };
+    if answered[0].is_leave() && answer != Some(true) {
+        windows::stay();
+    }
     let texts = ui.question.texts();
     ui.question.clear();
     if answer.is_none() {
@@ -2000,6 +2074,7 @@ fn answer_question(answer: Option<bool>) {
 
 /// A page starts or stops filling the screen. Chromium itself then says how to leave.
 pub fn page_filling(browser: &Browser, on: bool) {
+    let _window = windows::enter_of(browser.identifier());
     let id = Some(browser.identifier());
     let changed = update(|shell| {
         let changed = on != (shell.filling == id);
@@ -2120,6 +2195,7 @@ pub fn open_passwords() {
 }
 
 pub fn page_url(browser: &Browser, url: String) {
+    let _window = windows::enter_of(browser.identifier());
     if url.starts_with(ERROR_PAGE) {
         return;
     }
@@ -2140,12 +2216,14 @@ pub fn page_url(browser: &Browser, url: String) {
 }
 
 pub fn page_loaded(browser: &Browser) {
+    let _window = windows::enter_of(browser.identifier());
     if SHELL.with_borrow(|shell| shell.active_tab().is_some_and(|tab| tab.page.shows(browser))) {
         badges_changed();
     }
 }
 
 pub fn page_title(browser: &Browser, title: String) {
+    let _window = windows::enter_of(browser.identifier());
     if is_unlisted_chrome(browser) {
         return;
     }
@@ -2161,6 +2239,7 @@ pub fn page_title(browser: &Browser, title: String) {
 }
 
 pub fn page_icon(browser: &Browser, png: Vec<u8>) {
+    let _window = windows::enter_of(browser.identifier());
     let Some(icon) = Icon::new(&png) else { return };
     update(|shell| {
         if let Some(page) = shell.page_mut(browser) {
@@ -2173,12 +2252,17 @@ pub fn page_icon(browser: &Browser, png: Vec<u8>) {
         let same_site = shell.apps.iter_mut().filter(|app| address::host(&app.app.url) == site);
         if same_site.map(|app| app.icon = Some(icon.clone())).count() > 0 {
             shell.save_icon(&site, &icon.png);
+            windows::share(|other| {
+                let same_site = other.apps.iter_mut().filter(|app| address::host(&app.app.url) == site);
+                same_site.map(|app| app.icon = Some(icon.clone())).count() > 0
+            });
         }
     });
     render_soon();
 }
 
 pub fn page_capturing(browser: &Browser, capturing: bool) {
+    let _window = windows::enter_of(browser.identifier());
     update(|shell| {
         if let Some(page) = shell.page_mut(browser) {
             page.capturing = capturing;
@@ -2187,6 +2271,7 @@ pub fn page_capturing(browser: &Browser, capturing: bool) {
 }
 
 pub fn page_unloaded(browser: &Browser) {
+    let _window = windows::enter_of(browser.identifier());
     update(|shell| {
         if let Some(page) = shell.page_mut(browser) {
             page.unloaded = true;
@@ -2215,7 +2300,8 @@ fn unload_idle() {
     later(Action::UnloadIdle, IDLE_CHECK_MS);
 }
 
-pub fn navigation_changed() {
+pub fn navigation_changed(browser: &Browser) {
+    let _window = windows::enter_of(browser.identifier());
     render_soon();
 }
 
@@ -2246,11 +2332,21 @@ fn toggle_app(id: u32) {
     focus_page();
 }
 
+/// A window behind another one would ask for the user's attention if it took the focus, so that waits.
+fn focuses_late() -> bool {
+    let late = windows::is_behind();
+    update(|shell| shell.focus_late = late);
+    late
+}
+
 /// Focuses the open app, or else the active tab. Hiding a focused page would move focus to some button.
 fn focus_page() {
     let Some((shell, ui)) = snapshot() else {
         return;
     };
+    if focuses_late() {
+        return;
+    }
     let app_visible = !shell.bare || shell.filling.is_some_and(|browser| shell.is_in_app(browser));
     let app = shell.opened_app().filter(|_| app_visible).and_then(|app| app.page.as_ref());
     match app.or(shell.active_tab().map(|tab| &tab.page)) {
@@ -2304,6 +2400,25 @@ fn open_app_menu() {
     let button = ui.app_menu.bounds_in_screen();
     let below = Point { x: button.x + button.width, y: button.y + button.height };
     shell.open_app.into_iter().for_each(|id| rail::open_menu(&ui, id, &below));
+}
+
+/// Takes over the list that another window saved, and keeps the pages of apps that are still in it.
+fn adopt_apps() {
+    let Some((shell, _)) = snapshot() else { return };
+    let Ok(list) = apps::load(&shell.data_dir.join("apps")) else { return };
+    let is_gone = |app: &&WebApp| !list.iter().any(|new| new.url == app.app.url);
+    shell.apps.iter().filter(is_gone).for_each(|app| drop_app(app.id));
+    let mut known = update(|shell| std::mem::take(&mut shell.apps));
+    for app in list {
+        match known.iter().position(|old| old.app.url == app.url) {
+            Some(index) => {
+                let old = known.remove(index);
+                update(|shell| shell.apps.push(old));
+            }
+            None => list_app(app),
+        }
+    }
+    render();
 }
 
 fn remove_app(id: u32) {
@@ -2429,6 +2544,7 @@ fn fetch_searches() {
 }
 
 pub fn searches_suggested(typed: &str, searches: Vec<String>) {
+    let _window = windows::enter_where(|shell| shell.searched == typed);
     // Replacing the list under a chosen suggestion would choose another one.
     let current = update(|shell| {
         let current =
@@ -2659,7 +2775,7 @@ fn ask_pinned_badges() {
     // Asking loads another page where Chromium's own one is, which the user may look at or the active tab may need.
     // It also belongs to the main profile, whose extensions know nothing about the tabs in containers.
     let busy = shell.active_tab().is_some_and(|tab| tab.container.is_some())
-        || chrome_tab_url().is_some()
+        || answering_tab_url().is_some()
         || shell.active_tab().is_some_and(|tab| pages::Page::at(&tab.page.url).is_some());
     if busy {
         update(|shell| shell.badges.clear());
@@ -2713,6 +2829,7 @@ fn open_extension(extension: &Extension) {
 }
 
 pub fn popup_sized(width: i32, height: i32) {
+    let _window = enter_popup();
     // Each layout reports the size again, and another render for the same one would go on forever.
     let changed = update(|shell| {
         let old = std::mem::replace(&mut shell.popup_size, Size { width, height });
@@ -2724,6 +2841,7 @@ pub fn popup_sized(width: i32, height: i32) {
 }
 
 pub fn popup_loaded() {
+    let _window = enter_popup();
     let opened = update(|shell| {
         let opened = shell.popup_open.target == 0.0;
         shell.popup_open.target = 1.0;
@@ -2735,12 +2853,19 @@ pub fn popup_loaded() {
     }
 }
 
+/// Only one window has a popup open.
+fn enter_popup() -> Option<windows::Entered> {
+    windows::enter_where(|shell| shell.popup.is_some())
+}
+
 /// A click elsewhere takes the focus from the popup.
 pub fn popup_left() {
+    let _window = enter_popup();
     later(Action::CheckPopup, FOCUS_MS);
 }
 
 pub fn close_popup() {
+    let _window = enter_popup();
     later(Action::ClosePopup, 0);
 }
 
@@ -2763,7 +2888,7 @@ fn toggle_bookmark() {
     let page = SHELL.with_borrow(|shell| shell.active_tab().map(|tab| tab.page.clone()));
     if let Some(page) = page.filter(|page| address::is_web(&page.url)) {
         bookmarks::toggle(&page.url, page.name());
-        render();
+        windows::each(render);
     }
 }
 
@@ -2784,6 +2909,7 @@ fn open_own_page(page: pages::Page) {
 }
 
 pub fn own_page_loaded(browser: &Browser, page: pages::Page) {
+    let _window = windows::enter_of(browser.identifier());
     match page {
         pages::Page::Settings => {
             update(|shell| shell.sent_settings = Rc::default());
@@ -2806,6 +2932,14 @@ fn send(shell: &Shell, page: pages::Page, script: &str) {
     for (_, frame) in browsers.filter_map(|browser| pages::shown(&browser)).filter(|(shown, _)| *shown == page) {
         frame.execute_java_script(Some(&CefString::from(script)), None, 0);
     }
+}
+
+fn send_to_all(page: pages::Page, script: &str) {
+    windows::each(|| {
+        if let Some((shell, _)) = snapshot() {
+            send(&shell, page, script);
+        }
+    });
 }
 
 fn send_history() {
@@ -2846,6 +2980,7 @@ fn send_settings(shell: &Shell) {
 }
 
 pub fn run_command(browser: &Browser, command: Command) {
+    let _window = windows::enter_of(browser.identifier());
     let action = match command {
         Command::Ask(page, name, values) => {
             let Some(script) = page.script(&name, &values) else { return };
@@ -2853,7 +2988,7 @@ pub fn run_command(browser: &Browser, command: Command) {
                 forget_downloads(&name, &values);
             }
             if page == pages::Page::ClearData && name != "list" {
-                update(|shell| shell.closed.clear());
+                windows::each(|| update(|shell| shell.closed.clear()));
             }
             let browser = browser.clone();
             internal::ask(script.page, script.code, move |answer| {
@@ -2903,25 +3038,23 @@ pub fn run_command(browser: &Browser, command: Command) {
         }
         Command::AddContainer(name) => {
             containers::add(&name, containers::all().len() % groups::COLORS.len());
-            Some(Action::Render)
+            Some(Action::RenderAll)
         }
         Command::RenameContainer(id, name) => {
             containers::rename(id, &name);
-            Some(Action::Render)
+            Some(Action::RenderAll)
         }
         Command::ColorContainer(id, color) => {
             containers::set_color(id, color % groups::COLORS.len());
-            Some(Action::Render)
+            Some(Action::RenderAll)
         }
         Command::DeleteContainer { id, keeps_container } => {
             delete_container(id, keeps_container);
-            Some(Action::Render)
+            Some(Action::RenderAll)
         }
         Command::OfferAgain(site) => {
             saving::offer_again(&site);
-            if let Some((shell, _)) = snapshot() {
-                send(&shell, pages::Page::Passwords, &never_script());
-            }
+            send_to_all(pages::Page::Passwords, &never_script());
             None
         }
         Command::SearchHistory(typed) => {
@@ -2977,6 +3110,7 @@ fn toggle_rail() {
 
 /// Returns whether the shell can show the request.
 pub fn ask(request: Request) -> bool {
+    let _window = windows::enter_of(request.browser);
     let known = update(|shell| {
         let tabs = shell.tabs.iter().map(|tab| &tab.page);
         let mut pages = tabs.chain(shell.apps.iter().filter_map(|app| app.page.as_ref()));
@@ -2991,8 +3125,10 @@ pub fn ask(request: Request) -> bool {
 }
 
 pub fn prompt_dismissed(id: u64) {
-    update(|shell| shell.requests.retain(|request| !request.is_prompt(id)));
-    later(Action::Render, 0);
+    windows::each(|| {
+        update(|shell| shell.requests.retain(|request| !request.is_prompt(id)));
+        later(Action::Render, 0);
+    });
 }
 
 fn answer(allow: Option<bool>) {
@@ -3014,10 +3150,12 @@ fn answer(allow: Option<bool>) {
 
 /// Chromium retries some failed downloads, and each try starts like a new one.
 pub fn download_starting(id: downloads::Id) {
+    let _window = windows::enter_where(|shell| shell.has_download(id));
     SHELL.with_borrow(|shell| shell.downloads.iter().filter(|known| known.id == id).for_each(Download::free_name));
 }
 
 pub fn download_started(browser: &Browser, download: Download) {
+    let _window = windows::enter_of(browser.identifier());
     let in_container = download.id.0.is_some();
     let empty_tab = update(|shell| {
         match shell.downloads.iter_mut().find(|other| other.id == download.id) {
@@ -3044,6 +3182,7 @@ pub fn download_updated(
     total: i64,
     callback: Option<DownloadItemCallback>,
 ) {
+    let _window = windows::enter_where(|shell| shell.has_download(id));
     let finished = update(|shell| {
         let index =
             shell.downloads.iter().position(|download| download.id == id && download.state == State::Running)?;
@@ -3071,9 +3210,7 @@ pub fn download_updated(
 
 fn downloads_changed() {
     render_soon();
-    if let Some((shell, _)) = snapshot() {
-        send(&shell, pages::Page::Downloads, "window.changed?.()");
-    }
+    send_to_all(pages::Page::Downloads, "window.changed?.()");
 }
 
 fn close_downloads() {
@@ -3120,8 +3257,8 @@ fn forget_downloads(command: &str, values: &[String]) {
         "clear" => download.state == State::Running,
         _ => true,
     };
-    update(|shell| shell.downloads.retain(is_kept));
-    later(Action::Render, 0);
+    windows::each(|| update(|shell| shell.downloads.retain(is_kept)));
+    later(Action::RenderAll, 0);
 }
 
 fn is_hovered(button: &LabelButton) -> bool {
@@ -3253,7 +3390,8 @@ fn run(action: Action) {
     match action {
         Action::ReopenTab => reopen_tab(None),
         Action::ReopenClosed(place) => reopen_tab(Some(place)),
-        Action::Exit => SHELL.with_borrow(|shell| shell.ui.clone()).iter().for_each(|ui| ui.window.close()),
+        Action::NewWindow => open_new_window(Vec::new()),
+        Action::Exit => windows::exit(),
         Action::PrivateWindow => private::open_window(),
         Action::Move(step) if top_bar::step_pin(step) || rail::step(step) => {}
         Action::Move(step) => groups::move_active(step),
@@ -3287,11 +3425,11 @@ fn run(action: Action) {
         Action::CloseGroupEditor(keep) => groups::close_editor(keep),
         Action::CheckGroupEditor => groups::check_editor(),
         Action::FocusGroupName => groups::focus_name(),
-        Action::SaveSession => SHELL.with_borrow(|shell| {
-            if !shell.window_closing {
-                shell.save_session();
+        Action::SaveSession => {
+            if !SHELL.with_borrow(|shell| shell.window_closing) {
+                windows::save_session();
             }
-        }),
+        }
         Action::OpenFind => find::open(),
         Action::FindEdited => find::edited(),
         Action::Find(forward) => find::step(forward),
@@ -3366,6 +3504,7 @@ fn run(action: Action) {
         Action::AddressFocused => top_bar::address_focused(),
         Action::ToggleApp(id) => toggle_app(id),
         Action::AddApp => add_app(),
+        Action::AdoptApps => adopt_apps(),
         Action::ReloadApp => page(true).iter().for_each(Page::reload),
         Action::OpenAppMenu => open_app_menu(),
         Action::OpenAppInTab(id) => {
@@ -3428,6 +3567,11 @@ fn run(action: Action) {
         Action::ToggleBookmark => toggle_bookmark(),
         Action::OpenPage(page) => open_own_page(page),
         Action::SendHistory => send_history(),
+        Action::FocusLate => {
+            if update(|shell| std::mem::take(&mut shell.focus_late)) {
+                run(Action::TakeFocusBack);
+            }
+        }
         Action::TakeFocusBack => {
             let editing = snapshot().filter(|(shell, ui)| top_bar::is_edited(shell, ui)).map(|(_, ui)| ui);
             let (listed, site, menu, popup) = SHELL.with_borrow(|shell| {
@@ -3447,10 +3591,12 @@ fn run(action: Action) {
             settings::choose(choice);
             SHELL.with_borrow(Shell::save_settings);
             handlers::apply_appearance();
-            if let Some((shell, ui)) = snapshot() {
-                arrange(&ui, shell.bare);
-            }
-            render();
+            windows::each(|| {
+                if let Some((shell, ui)) = snapshot() {
+                    arrange(&ui, shell.bare);
+                }
+                render();
+            });
         }
         Action::OpenChromePage(url) => open_url(url.into()),
         Action::DropParked => drop_parked(),
@@ -3486,6 +3632,7 @@ fn run(action: Action) {
         }
         Action::Frame => frame(),
         Action::Render => render(),
+        Action::RenderAll => windows::each(render),
         Action::RenderGathered => {
             update(|shell| shell.render_due = false);
             render();
@@ -3500,8 +3647,13 @@ fn run(action: Action) {
     }
 }
 
+/// Runs in this window, whichever the user is in by then.
 fn later(action: Action, delay_ms: i64) {
-    post_delayed_task(ThreadId::UI, Some(&mut RunAction::new(action)), delay_ms);
+    later_in(windows::current(), action, delay_ms);
+}
+
+fn later_in(window: u32, action: Action, delay_ms: i64) {
+    post_delayed_task(ThreadId::UI, Some(&mut RunAction::new(window, action)), delay_ms);
 }
 
 fn uncover(ui: &Ui) {
@@ -4148,8 +4300,9 @@ fn set_label(button: &LabelButton, label: &str) {
 }
 
 fn button(label: &str, tooltip: &str, action: Action) -> LabelButton {
-    let button = label_button_create(Some(&mut ActionButton::new(action)), Some(&CefString::from(label)))
-        .expect("CEF could not create a button");
+    let button =
+        label_button_create(Some(&mut ActionButton::new(windows::current(), action)), Some(&CefString::from(label)))
+            .expect("CEF could not create a button");
     button.set_tooltip_text(Some(&CefString::from(tooltip)));
     button.set_horizontal_alignment(HorizontalAlignment::CENTER);
     button.set_minimum_size(Some(&Size { width: BUTTON_SIZE, height: BUTTON_SIZE }));
@@ -4415,7 +4568,7 @@ fn build(window: &Window) -> Ui {
     sidebar_space.set_insets(Some(&none()));
     sidebar_space.set_minimum_size(Some(&Size { width: 1, height: CARD_RADIUS }));
     let tab_list = TabList::new(window);
-    let sidebar = panel_create(Some(&mut Sidebar::new())).expect("CEF could not create the sidebar");
+    let sidebar = panel_create(Some(&mut Sidebar::new(windows::current()))).expect("CEF could not create the sidebar");
     stack(
         &sidebar,
         false,
@@ -4519,7 +4672,7 @@ fn build(window: &Window) -> Ui {
     let all_extensions_pill =
         Rc::new(Pill::new(panel(None), View::from(&all_extensions), &[&all_extensions], (GAP / 2, 1), RADIUS));
     rows.push((View::from(&all_extensions_pill.view), 0));
-    let extension_list = panel_create(Some(&mut CardList::new(Action::CheckExtensions)))
+    let extension_list = panel_create(Some(&mut CardList::new(windows::current(), Action::CheckExtensions)))
         .expect("CEF could not create the extension list");
     extension_list.set_focusable(1);
     stack(&extension_list, false, Insets { top: GAP / 2, bottom: GAP / 2, ..none() }, 0, &rows);
@@ -4664,11 +4817,14 @@ fn build(window: &Window) -> Ui {
 
 wrap_task! {
     struct OpenTab {
+        window: u32,
         url: String,
     }
 
     impl Task {
         fn execute(&self) {
+            // The page still opens if its window closed.
+            let _window = windows::enter(self.window);
             open_tab(&self.url, None, true);
         }
     }
@@ -4676,12 +4832,15 @@ wrap_task! {
 
 wrap_task! {
     struct RunAction {
+        window: u32,
         action: Action,
     }
 
     impl Task {
         fn execute(&self) {
-            run(self.action);
+            if let Some(_window) = windows::enter(self.window) {
+                run(self.action);
+            }
         }
     }
 }
@@ -4723,12 +4882,13 @@ wrap_panel_delegate! {
 
 wrap_panel_delegate! {
     struct CardList {
+        window: u32,
         check: Action,
     }
 
     impl ViewDelegate {
         fn on_blur(&self, _view: Option<&mut View>) {
-            later(self.check, FOCUS_MS);
+            later_in(self.window, self.check, FOCUS_MS);
         }
     }
 
@@ -4736,11 +4896,13 @@ wrap_panel_delegate! {
 }
 
 wrap_panel_delegate! {
-    struct Sidebar {}
+    struct Sidebar {
+        window: u32,
+    }
 
     impl ViewDelegate {
         fn on_theme_changed(&self, _view: Option<&mut View>) {
-            later(Action::Render, 0);
+            later_in(self.window, Action::Render, 0);
         }
     }
 
@@ -4749,11 +4911,13 @@ wrap_panel_delegate! {
 
 wrap_button_delegate! {
     struct ActionButton {
+        window: u32,
         action: Action,
     }
 
     impl ViewDelegate {
         fn on_blur(&self, _view: Option<&mut View>) {
+            let _window = windows::enter(self.window);
             let in_list = Action::OpenPage(pages::Page::Extensions);
             if matches!(self.action, Action::ColorGroup(_) | Action::Ungroup) {
                 later(Action::CheckGroupEditor, FOCUS_MS);
@@ -4774,10 +4938,11 @@ wrap_button_delegate! {
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
             // Deferred, because closing a tab destroys the button that is still handling this click.
-            later(self.action, 0);
+            later_in(self.window, self.action, 0);
         }
 
         fn on_button_state_changed(&self, button: Option<&mut Button>) {
+            let Some(_window) = windows::enter(self.window) else { return };
             animate_buttons();
             let state = button.map_or(ButtonState::NORMAL, |button| button.state());
             match self.action {
@@ -4812,6 +4977,7 @@ wrap_button_delegate! {
 
 wrap_textfield_delegate! {
     struct GripField {
+        window: u32,
         action: Action,
     }
 
@@ -4819,15 +4985,17 @@ wrap_textfield_delegate! {
 
     impl TextfieldDelegate {
         fn on_after_user_action(&self, _textfield: Option<&mut Textfield>) {
-            later(self.action, 0);
+            later_in(self.window, self.action, 0);
         }
     }
 }
 
 wrap_window_delegate! {
     struct ShellWindow {
+        id: u32,
         data_dir: PathBuf,
         urls: Vec<String>,
+        session: Session,
     }
 
     impl ViewDelegate {
@@ -4854,10 +5022,11 @@ wrap_window_delegate! {
         fn on_window_created(&self, window: Option<&mut Window>) {
             let Some(window) = window else { return };
             icon::set(window);
+            windows::add(self.id, self.data_dir.clone());
+            let _window = windows::enter(self.id);
             let ui = build(window);
             update(|shell| {
                 shell.ui = Some(ui);
-                shell.data_dir = self.data_dir.clone();
                 shell.load_layout();
             });
             let file = self.data_dir.join("apps");
@@ -4869,7 +5038,7 @@ wrap_window_delegate! {
                 window.set_accelerator(id as i32, *key, held(SHIFT), held(CTRL), held(ALT), 1);
             }
             window.show();
-            restore_tabs();
+            restore_tabs(self.session.clone());
             self.urls.iter().for_each(|url| open_tab(url, None, true));
             if SHELL.with_borrow(|shell| shell.tabs.is_empty()) {
                 open_tab(BLANK, None, true);
@@ -4877,7 +5046,15 @@ wrap_window_delegate! {
             later(Action::UnloadIdle, IDLE_CHECK_MS);
         }
 
+        fn on_window_activation_changed(&self, _window: Option<&mut Window>, active: i32) {
+            if active != 0 {
+                windows::used(self.id);
+                later_in(self.id, Action::FocusLate, 0);
+            }
+        }
+
         fn on_window_bounds_changed(&self, _window: Option<&mut Window>, _new_bounds: Option<&Rect>) {
+            let Some(_window) = windows::enter(self.id) else { return };
             if let Some((shell, ui)) = snapshot() {
                 place(&shell, &ui);
                 // The layout inside the window may only follow after this.
@@ -4886,12 +5063,20 @@ wrap_window_delegate! {
         }
 
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
-            let shell = SHELL.take();
+            let answered = windows::ids().first() == Some(&self.id);
+            let Some(shell) = windows::remove(self.id) else { return };
             shell.downloads.iter().for_each(Download::free_name);
             drop(shell);
+            if !windows::ids().is_empty() {
+                windows::save_session();
+                if answered {
+                    internal::move_on();
+                }
+            }
         }
 
         fn on_accelerator(&self, _window: Option<&mut Window>, command_id: i32) -> i32 {
+            let Some(_window) = windows::enter(self.id) else { return 0 };
             if command_id == ESCAPE {
                 later(Action::Escape, 0);
                 return 1;
@@ -4903,6 +5088,7 @@ wrap_window_delegate! {
 
         /// Only gets the keys that nothing else used.
         fn on_key_event(&self, _window: Option<&mut Window>, event: Option<&KeyEvent>) -> i32 {
+            let Some(_window) = windows::enter(self.id) else { return 0 };
             let escapes = event
                 .is_some_and(|event| event.type_ == KeyEventType::RAWKEYDOWN && event.windows_key_code == VK_ESCAPE);
             let closes = escapes && SHELL.with_borrow(|shell| shell.show_extensions);
@@ -4923,11 +5109,12 @@ wrap_window_delegate! {
         }
 
         fn can_close(&self, _window: Option<&mut Window>) -> i32 {
+            let Some(_window) = windows::enter(self.id) else { return 1 };
+            if !SHELL.with_borrow(|shell| shell.window_closing) {
+                windows::save_session();
+            }
             // Each page may first ask about unsaved changes. CEF closes the window again after each one agrees.
             let hosts: Vec<BrowserHost> = update(|shell| {
-                if !shell.window_closing && !private::is_on() {
-                    shell.save_session();
-                }
                 shell.window_closing = true;
                 let tabs = shell.tabs.iter().map(|tab| &tab.page);
                 let apps = shell.apps.iter().filter_map(|app| app.page.as_ref());

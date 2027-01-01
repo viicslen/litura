@@ -97,7 +97,7 @@ pub fn page_said(browser: &Browser, frame: &Frame, message: &ProcessMessage) -> 
             let on = message.argument_list().is_some_and(|list| list.bool(0) != 0);
             shell::page_sound(browser, CefString::from(&frame.identifier()).to_string(), on);
         }
-        ZOOM => shell::navigation_changed(),
+        ZOOM => shell::navigation_changed(browser),
         _ => return false,
     }
     true

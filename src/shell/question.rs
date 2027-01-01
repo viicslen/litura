@@ -35,8 +35,9 @@ impl QuestionCard {
             line
         };
         let lines: Vec<LabelButton> = (0..LINES).map(line).collect();
-        let fields =
-            [0, 1].map(|_| textfield_create(Some(&mut QuestionField::new())).expect("CEF could not create a field"));
+        let fields = [0, 1].map(|_| {
+            textfield_create(Some(&mut QuestionField::new(windows::current()))).expect("CEF could not create a field")
+        });
         let field_pills = fields.each_ref().map(|field| {
             field.set_insets(Some(&Insets { left: 14, right: 14, ..Default::default() }));
             Rc::new(Pill { is_field: true, ..Pill::new(panel(None), View::from(field), &[], (0, 0), BUTTON_SIZE / 2) })
@@ -190,7 +191,9 @@ fn wrap(text: &str, fits: impl Fn(&str) -> bool) -> Vec<String> {
 }
 
 wrap_textfield_delegate! {
-    struct QuestionField {}
+    struct QuestionField {
+        window: u32,
+    }
 
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
@@ -198,11 +201,11 @@ wrap_textfield_delegate! {
         }
 
         fn on_focus(&self, _view: Option<&mut View>) {
-            later(Action::Render, 0);
+            later_in(self.window, Action::Render, 0);
         }
 
         fn on_blur(&self, _view: Option<&mut View>) {
-            later(Action::Render, 0);
+            later_in(self.window, Action::Render, 0);
         }
     }
 
@@ -210,7 +213,7 @@ wrap_textfield_delegate! {
         fn on_key_event(&self, _textfield: Option<&mut Textfield>, event: Option<&KeyEvent>) -> i32 {
             let enter = event.is_some_and(|event| event.type_ == KeyEventType::RAWKEYDOWN && event.windows_key_code == VK_RETURN);
             if enter {
-                later(Action::AnswerQuestion(Some(true)), 0);
+                later_in(self.window, Action::AnswerQuestion(Some(true)), 0);
             }
             enter as _
         }

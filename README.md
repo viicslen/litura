@@ -35,12 +35,13 @@ Pages from your history come first, then searches from Google, DuckDuckGo, Brave
 </tr>
 </table>
 
-- **One menu for the rest.** The ⋮ button at the end of the top bar opens Litura's pages, private windows, zoom, printing and more. History lists the tabs you closed last, and Bookmarks lists saved pages.
+- **One menu for the rest.** The ⋮ button at the end of the top bar opens Litura's pages, new windows, zoom, printing and more. History lists the tabs you closed last, and Bookmarks lists saved pages.
 - **Web apps in a side panel.** Claude, ChatGPT, Gemini and NixOS package search are there from the start, and you can add any site. Drag their icons to sort them, there or in the settings, and right-click one to open it in a tab or remove it. The panel sits beside the page or floats over it.
 - **Extensions.** Chrome extensions run, including ad blockers such as uBlock Origin Lite. The puzzle button in the top bar opens their popups. You can pin the ones you use most beside it, drag them into order and right-click one to unpin it. A pin shows the extension's badge, such as a count.
 - **Bookmarks.** The star saves a page, and suggestions show it first. You can import bookmarks from another browser.
 - **Passwords.** Litura offers to save them after you sign in, and fills one in when you pick the account.
 - **Containers.** Sign in to the same site with several accounts, each in its own tab. You name and color containers in the settings, then right-click a tab or the empty space below the tabs to open one. Each has its own sign-ins, history and site data. Links and popups stay in the container of their tab, and a colored line marks its tabs.
+- **Several windows.** Each window has its own tabs, and all of them come back the next time you start Litura. Web apps, bookmarks and settings are the same in every window. If you close one of several windows, its tabs don't come back.
 - **Private windows.** Litura forgets what you do in one. The data stays in memory until you close it, and only downloaded files remain.
 - **Tabs that come back.** Litura opens with the tabs you had, and loads each one when you select it. Drag tabs to sort them, and mute the ones that play sound.
 - **Right-click menus.** Right-click a tab, a group, several selected tabs or the empty space below them for everything you can do there. A middle click closes a tab.
@@ -89,6 +90,7 @@ Chromium's main pages are replaced by lighter ones. They show and change the sam
 | <kbd>Ctrl</kbd> <kbd>T</kbd> | New tab |
 | <kbd>Ctrl</kbd> <kbd>W</kbd> | Close the tab |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>T</kbd> | Reopen the last closed tab |
+| <kbd>Ctrl</kbd> <kbd>N</kbd> | New window |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>N</kbd> | New private window |
 | <kbd>Ctrl</kbd> <kbd>Tab</kbd> / <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Tab</kbd> | Next or previous tab |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Page Up</kbd> / <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Page Down</kbd> | Move the tab up or down, also into and out of groups, or the focused pinned extension left or right, or the focused web app up or down |
@@ -198,6 +200,7 @@ The interface is made of CEF's native views, except for the tab list, the top ba
 | Path | Contents |
 | --- | --- |
 | [`src/shell.rs`](src/shell.rs) | The window: tabs, panels, address bar and shortcuts |
+| [`src/shell/windows.rs`](src/shell/windows.rs) | Several windows, and which one the shell works on |
 | [`src/shell/tab_list.rs`](src/shell/tab_list.rs) | The tab list and its menus |
 | [`src/shell/top_bar.rs`](src/shell/top_bar.rs), [`src/shell/rail.rs`](src/shell/rail.rs) | The top bar and the web apps on the right |
 | [`src/shell/main_menu.rs`](src/shell/main_menu.rs) | The menu and its lists |

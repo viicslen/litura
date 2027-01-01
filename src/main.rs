@@ -92,7 +92,11 @@ wrap_browser_process_handler! {
             let folder = PathBuf::from(current_directory.map(CefString::to_string).unwrap_or_default());
             let mut urls = addresses(line, &folder);
             urls.extend(url_switch(line).filter(|url| address::is_web(url)));
-            shell::open_from_outside(urls);
+            if line.has_switch(Some(&shell::NEW_WINDOW.into())) != 0 {
+                shell::open_new_window(urls);
+            } else {
+                shell::open_from_outside(urls);
+            }
             1
         }
 
@@ -111,7 +115,7 @@ wrap_browser_process_handler! {
             handlers::apply_appearance();
             pages::serve();
             containers::load(&self.data_dir);
-            shell::open_window(self.data_dir.clone(), urls);
+            shell::open_windows(self.data_dir.clone(), urls);
         }
     }
 }

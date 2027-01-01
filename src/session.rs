@@ -64,6 +64,9 @@ impl Saved {
     }
 }
 
+/// The line between the tabs of two windows. Older versions skip it, and open all tabs in one window.
+pub const NEXT_WINDOW: &str = "window\n";
+
 /// One tab per line, with its group at the end, then how it's tiled and its container. A star marks the active one.
 /// Lines without a tab character are about groups, and older versions skip them.
 pub fn write(session: &Session) -> String {
@@ -118,9 +121,15 @@ pub fn save(file: &Path, text: &str) -> io::Result<()> {
     fs::rename(partial, file)
 }
 
-/// A missing or damaged file gives no tabs.
-pub fn load(file: &Path) -> Session {
-    fs::read(file).map(|bytes| read(&String::from_utf8_lossy(&bytes))).unwrap_or_default()
+/// One for each window with tabs. A missing or damaged file gives none.
+pub fn load(file: &Path) -> Vec<Session> {
+    fs::read(file).map(|bytes| read_all(&String::from_utf8_lossy(&bytes))).unwrap_or_default()
+}
+
+fn read_all(text: &str) -> Vec<Session> {
+    let lines: Vec<&str> = text.lines().collect();
+    let windows = lines.split(|line| *line == NEXT_WINDOW.trim_end()).map(|lines| read(&lines.join("\n")));
+    windows.filter(|session| !session.tabs.is_empty()).collect()
 }
 
 #[cfg(test)]
@@ -146,6 +155,18 @@ mod tests {
         ];
         let session = Session { groups, collapsed_sites: vec!["a.b".into()], tabs };
         assert_eq!(read(&write(&session)), session);
+    }
+
+    #[test]
+    fn windows_stay_apart() {
+        let session = |url| Session { tabs: vec![Saved::new(url, "window", false).unwrap()], ..Default::default() };
+        let (one, two) = (session("https://a.b"), session("https://c.d"));
+        let text = [write(&one), write(&two)].join(NEXT_WINDOW);
+        assert_eq!(read_all(&text), [one.clone(), two.clone()]);
+        // What an older version makes of it.
+        assert_eq!(read(&text).tabs, [one.tabs.clone(), two.tabs].concat());
+        assert_eq!(read_all(&format!("{NEXT_WINDOW}{}{NEXT_WINDOW}", write(&one))), [one]);
+        assert_eq!(read_all(""), []);
     }
 
     #[test]

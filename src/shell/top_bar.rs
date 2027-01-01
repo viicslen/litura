@@ -183,10 +183,13 @@ pub fn run(shell: &Shell, ui: &Ui, panel: &WebPanel, command: &[&str]) {
             });
             panel.run_script(&web_panel::glyphs_script(&GLYPHS));
             write_address(ui, &shell.address_text, false);
-            if is_edited(shell, ui) {
+            // The page is hidden until this, and a hidden field can't take the focus.
+            super::run(Action::Render);
+            // Not only with the focus, which the bar gets later in a new window.
+            if shell.top_bar.on_address {
                 select_address(ui);
             }
-            Action::Render
+            return;
         }
         ["focus", kind, id] => {
             update(|shell| (shell.top_bar.on_address, shell.top_bar.on_pin) = (*kind == "address", (*id).into()));

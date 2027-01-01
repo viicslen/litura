@@ -40,7 +40,7 @@ type Arrangement = (bool, Vec<(u32, Tiling)>);
 pub struct TileViews {
     corners: Vec<Corners>,
     /// Between tiles that are side by side, and between stacked ones.
-    grips: Vec<Grip>,
+    pub grips: Vec<Grip>,
     edges: Vec<(LabelButton, OverlayController)>,
     /// Lie over the pages while a tab or an edge is dragged, each where it would go.
     places: Vec<(Rc<Shape>, OverlayController)>,
@@ -403,20 +403,20 @@ pub fn place(shell: &Shell, ui: &Ui, theme: Theme, window: &Rect, uncovered: i32
             width: pages.width,
             height: GAP,
         });
-        edge.set_bounds(Some(below.as_ref().unwrap_or(&away)));
+        move_overlay(edge, below.as_ref().unwrap_or(&away));
     }
 
     let places = shell.tile_places() as i32;
     for ((shape, overlay), index) in ui.tiles.places.iter().zip(0..) {
         if index >= places {
-            overlay.set_bounds(Some(&away));
+            move_overlay(overlay, &away);
             continue;
         }
         let length = |whole: i32| (whole - (places - 1) * GAP) / places;
         let (width, height) =
             if stacked { (pages.width, length(pages.height)) } else { (length(pages.width), pages.height) };
         let (x, y) = if stacked { (0, index * (height + GAP)) } else { (index * (width + GAP), 0) };
-        overlay.set_bounds(Some(&Rect { x: pages.x + x, y: pages.y + y, width, height }));
+        move_overlay(overlay, &Rect { x: pages.x + x, y: pages.y + y, width, height });
         let is_target = shell.lift.as_ref().is_some_and(|lift| lift.tile == Some(index as usize));
         let (radii, fill) = ((RADIUS, RADIUS), fade(theme.accent, if is_target { 0.45 } else { 0.2 }));
         shape.draw(Rounded { width, height, pad: (0, 0), radii, fill, outline: theme.accent });

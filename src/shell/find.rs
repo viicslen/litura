@@ -154,7 +154,7 @@ pub fn found(browser: &Browser, count: i32, current: i32) {
         Some(())
     });
     if changed.is_some() {
-        later(Action::Render, 0);
+        render_soon();
     }
 }
 

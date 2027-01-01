@@ -46,7 +46,7 @@
 
   window.show = (search, visits, icons, more) => {
     // An answer to an older search arrives while the next one is on its way.
-    if (document.body.className && search !== field.value) return;
+    if ((document.body.className || typing) && search !== field.value) return;
     field.value = search;
     icons = new Map(icons);
     list.replaceChildren();

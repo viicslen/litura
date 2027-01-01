@@ -415,8 +415,8 @@ wrap_display_handler! {
         fn on_favicon_urlchange(&self, browser: Option<&mut Browser>, icon_urls: Option<&mut CefStringList>) {
             let (Some(browser), Some(urls)) = (browser, icon_urls) else { return };
             let Some(url) = std::mem::take(urls).into_iter().next() else { return };
-            if let Some(host) = browser.host() {
-                let mut done = IconDownloaded::new(browser.clone());
+            if let Some(host) = browser.host().filter(|_| shell::icon_changed(browser, &url)) {
+                let mut done = IconDownloaded::new(browser.clone(), url.clone());
                 host.download_image(Some(&CefString::from(url.as_str())), 1, 32, 0, Some(&mut done));
             }
         }
@@ -426,6 +426,7 @@ wrap_display_handler! {
 wrap_download_image_callback! {
     struct IconDownloaded {
         browser: Browser,
+        url: String,
     }
 
     impl DownloadImageCallback {
@@ -435,7 +436,7 @@ wrap_download_image_callback! {
             if let Some(png) = image.and_then(|image| image.as_png(1.0, 1, Some(&mut width), Some(&mut height))) {
                 let mut bytes = vec![0; png.size()];
                 png.data(Some(&mut bytes), 0);
-                shell::page_icon(&self.browser, bytes);
+                shell::page_icon(&self.browser, &self.url, bytes);
             }
         }
     }

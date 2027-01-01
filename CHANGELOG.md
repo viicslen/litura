@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.5.0](https://github.com/viicslen/litura/compare/v0.4.0...v0.5.0) (2027-01-01)
+
+
+### Features
+
+* grey out the icons of unloaded tabs ([#31](https://github.com/viicslen/litura/issues/31)) ([6b44a68](https://github.com/viicslen/litura/commit/6b44a683aa41228f6aa2fb9e7930e933465d930b))
+* open everything from one menu, like in Chromium ([#34](https://github.com/viicslen/litura/issues/34)) ([f677431](https://github.com/viicslen/litura/commit/f6774319953b5200149f9de6e3612ae43c7daf7f))
+* open several windows with tabs of their own ([#35](https://github.com/viicslen/litura/issues/35)) ([163bd3a](https://github.com/viicslen/litura/commit/163bd3a7a1b55f8aa34a89801384e3f1c613dcce))
+
 ## [0.4.0](https://github.com/viicslen/litura/compare/v0.3.1...v0.4.0) (2026-12-31)
 
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.1](https://github.com/viicslen/litura/compare/v0.5.0...v0.5.1) (2027-01-01)
+
+
+### Performance Improvements
+
+* keep typing smooth with a long history ([#36](https://github.com/viicslen/litura/issues/36)) ([66563ab](https://github.com/viicslen/litura/commit/66563abccebfce90a65f850be2708cb48f9c2781))
+* search the history without holding up typing ([66563ab](https://github.com/viicslen/litura/commit/66563abccebfce90a65f850be2708cb48f9c2781))
+
 ## [0.5.0](https://github.com/viicslen/litura/compare/v0.4.0...v0.5.0) (2027-01-01)
 
 

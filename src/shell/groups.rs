@@ -99,7 +99,8 @@ impl Editor {
     const HEIGHT: i32 = 2 * BUTTON_SIZE + SWATCH_HEIGHT + 4 * GAP;
 
     pub fn new(window: &Window) -> Self {
-        let field = textfield_create(Some(&mut GroupName::new())).expect("CEF could not create a field");
+        let field =
+            textfield_create(Some(&mut GroupName::new(windows::current()))).expect("CEF could not create a field");
         field.set_accessible_name(Some(&"Group Name".into()));
         field.set_insets(Some(&Insets { left: GAP, right: GAP, ..Default::default() }));
         let field_pill = Pill::new(panel(None), View::from(&field), &[], (0, 0), RADIUS);
@@ -649,16 +650,18 @@ pub fn ungroup() {
 }
 
 wrap_textfield_delegate! {
-    struct GroupName {}
+    struct GroupName {
+        window: u32,
+    }
 
     impl ViewDelegate {
         fn on_focus(&self, _view: Option<&mut View>) {
-            later(Action::Render, 0);
+            later_in(self.window, Action::Render, 0);
         }
 
         fn on_blur(&self, _view: Option<&mut View>) {
             // The field also loses the focus for a moment while its card becomes active.
-            later(Action::CheckGroupEditor, FOCUS_MS);
+            later_in(self.window, Action::CheckGroupEditor, FOCUS_MS);
         }
     }
 
@@ -666,8 +669,8 @@ wrap_textfield_delegate! {
         fn on_key_event(&self, _textfield: Option<&mut Textfield>, event: Option<&KeyEvent>) -> i32 {
             let Some(event) = event.filter(|event| event.type_ == KeyEventType::RAWKEYDOWN) else { return 0 };
             match event.windows_key_code {
-                VK_RETURN => later(Action::CloseGroupEditor(true), 0),
-                VK_ESCAPE => later(Action::CloseGroupEditor(false), 0),
+                VK_RETURN => later_in(self.window, Action::CloseGroupEditor(true), 0),
+                VK_ESCAPE => later_in(self.window, Action::CloseGroupEditor(false), 0),
                 _ => return 0,
             }
             1

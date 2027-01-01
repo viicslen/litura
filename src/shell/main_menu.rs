@@ -42,6 +42,7 @@ type Item = (Glyph, &'static str, Does);
 const SECTIONS: [&[Item]; 4] = [
     &[
         (paint::PLUS, "New Tab", Does::Run(Action::PromptTab)),
+        (paint::WINDOW, "New Window", Does::Run(Action::NewWindow)),
         (paint::PRIVATE, "New Private Window", Does::Run(Action::PrivateWindow)),
     ],
     &[
@@ -147,7 +148,8 @@ pub struct MainMenu {
 }
 
 fn list_panel() -> Panel {
-    let list = panel_create(Some(&mut CardList::new(Action::CheckMenu))).expect("CEF could not create a list");
+    let list = panel_create(Some(&mut CardList::new(windows::current(), Action::CheckMenu)))
+        .expect("CEF could not create a list");
     list.set_focusable(1);
     list
 }
@@ -522,6 +524,7 @@ mod tests {
 
     #[test]
     fn writes_shortcuts() {
+        assert_eq!(keys(Action::NewWindow), "Ctrl+N");
         assert_eq!(keys(Action::PrivateWindow), "Ctrl+Shift+N");
         assert_eq!(keys(Action::OpenPage(Own::Settings)), "Ctrl+,");
         assert_eq!(keys(Action::OpenPage(Own::ClearData)), "Ctrl+Shift+Del");

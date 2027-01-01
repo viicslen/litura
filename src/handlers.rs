@@ -87,7 +87,9 @@ wrap_browser_view_delegate! {
                 return 1;
             }
             // Adopting the view, instead of opening its URL again, keeps window.opener working.
-            let container = browser_view.and_then(|opener| containers::of(&opener.browser()?));
+            let opener = browser_view.and_then(|opener| opener.browser());
+            let _window = opener.as_ref().and_then(|opener| shell::enter_window_of(opener.identifier()));
+            let container = opener.and_then(|opener| containers::of(&opener));
             shell::add_tab(popup.clone(), String::new(), container, true);
             1
         }
@@ -374,7 +376,7 @@ wrap_focus_handler! {
         fn on_got_focus(&self, browser: Option<&mut Browser>) {
             let Some(browser) = browser else { return };
             if shell::is_hidden_chrome(browser) {
-                shell::take_focus_back();
+                shell::take_focus_back(browser);
             } else {
                 shell::page_focused(browser);
             }
@@ -444,8 +446,8 @@ wrap_load_handler! {
 
     impl LoadHandler {
         fn on_loading_state_change(&self, browser: Option<&mut Browser>, _loading: i32, _back: i32, _forward: i32) {
-            if !browser.is_some_and(|browser| shell::is_unlisted_chrome(browser)) {
-                shell::navigation_changed();
+            if let Some(browser) = browser.filter(|browser| !shell::is_unlisted_chrome(browser)) {
+                shell::navigation_changed(browser);
             }
         }
 
@@ -565,6 +567,7 @@ wrap_request_handler! {
             target_disposition: WindowOpenDisposition,
             _user_gesture: i32,
         ) -> i32 {
+            let _window = browser.as_ref().and_then(|browser| shell::enter_window_of(browser.identifier()));
             let container = browser.and_then(|browser| containers::of(browser));
             let foreground = target_disposition != WindowOpenDisposition::NEW_BACKGROUND_TAB;
             shell::open_tab(&text(target_url), container, foreground);

@@ -39,9 +39,34 @@ thread_local! {
 // shortcut: if Chromium's page crashes during a question, later ones wait forever. Restart the queue from
 // `on_render_process_terminated` if that ever happens.
 pub fn ask(page: &str, script: String, then: impl FnOnce(Result<String, String>) + 'static) {
+    let window = shell::current_window();
+    let then = move |answer| {
+        // What the answer is for may still matter after its window closed, such as an error.
+        let _window = shell::enter_window(window);
+        then(answer);
+    };
     WORKER.with_borrow_mut(|worker| {
         worker.waiting.push_back(Question { page: page.into(), script, then: Box::new(then) })
     });
+    advance();
+}
+
+fn is_answering(browser: &Browser) -> bool {
+    shell::answering_browser().is_some_and(|own| own.identifier() == browser.identifier())
+}
+
+/// The window with the hidden page closed, so the one of another window answers from now on.
+pub fn move_on() {
+    let asked = WORKER.with_borrow_mut(|worker| {
+        // Asking again could change something twice.
+        let asked = worker.asked.take().and_then(|_| worker.waiting.pop_front());
+        *worker =
+            Worker { waiting: std::mem::take(&mut worker.waiting), last_id: worker.last_id, ..Default::default() };
+        asked
+    });
+    if let Some(question) = asked {
+        (question.then)(Err("the window closed".into()));
+    }
     advance();
 }
 
@@ -56,13 +81,13 @@ pub fn is_asking() -> bool {
 }
 
 pub fn page_loading(browser: &Browser) {
-    if shell::is_chrome_browser(browser) {
+    if is_answering(browser) {
         WORKER.with_borrow_mut(|worker| worker.loaded.clear());
     }
 }
 
 pub fn page_loaded(browser: &Browser) {
-    if shell::is_chrome_browser(browser)
+    if is_answering(browser)
         && let Some(frame) = browser.main_frame()
     {
         WORKER.with_borrow_mut(|worker| {
@@ -77,7 +102,7 @@ pub fn page_loaded(browser: &Browser) {
 pub fn page_failed(browser: &Browser, url: &str) -> bool {
     let question = WORKER.with_borrow_mut(|worker| {
         let waits = worker.asked.is_none() && worker.waiting.front().is_some_and(|front| url.starts_with(&front.page));
-        let question = worker.waiting.pop_front_if(|_| waits && shell::is_chrome_browser(browser))?;
+        let question = worker.waiting.pop_front_if(|_| waits && is_answering(browser))?;
         worker.loading.clear();
         Some(question)
     });
@@ -96,13 +121,13 @@ enum Step {
 }
 
 fn advance() {
-    let Some(browser) = shell::chrome_browser() else { return };
+    let Some(browser) = shell::answering_browser() else { return };
     let Some(host) = browser.host() else { return };
     if WORKER.with_borrow(|worker| worker.observer.is_none()) {
         let observer = host.add_dev_tools_message_observer(Some(&mut Answers::new()));
         WORKER.with_borrow_mut(|worker| worker.observer = observer);
     }
-    let users = shell::chrome_tab_url();
+    let users = shell::answering_tab_url();
     let next = WORKER.with_borrow_mut(|worker| {
         if worker.asked.is_some() {
             return None;

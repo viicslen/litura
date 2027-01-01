@@ -24,10 +24,11 @@ use crate::{
 use cef::{sys::cef_color_id_t, *};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     path::PathBuf,
     rc::Rc,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -268,6 +269,7 @@ enum Action {
     /// Also in the other windows.
     RenderAll,
     RenderGathered,
+    ThemeChanged,
     SidebarSpace,
     TabsEdge,
     BarEdge,
@@ -373,6 +375,8 @@ struct Page {
     url: String,
     title: String,
     icon: Option<Icon>,
+    /// Where the icon was last loaded from, since the page loaded.
+    icon_url: String,
     /// Since when nobody sees the page.
     hidden_since: Option<Instant>,
     /// Uses the camera or microphone.
@@ -556,7 +560,7 @@ impl Corners {
             let x = left - window.x + if right { width - RADIUS } else { 0 };
             let y = top - window.y + if bottom { height - RADIUS } else { 0 };
             let x = if visible && x + RADIUS <= limit { x } else { -RADIUS };
-            overlay.set_bounds(Some(&Rect { x, y, width: RADIUS, height: RADIUS }));
+            move_overlay(overlay, &Rect { x, y, width: RADIUS, height: RADIUS });
         }
     }
 }
@@ -578,6 +582,8 @@ struct Grip {
     view: Panel,
     clip: ScrollView,
     overlay: OverlayController,
+    /// The color that it got last.
+    behind: Rc<Cell<Option<u32>>>,
 }
 
 impl Grip {
@@ -613,13 +619,16 @@ impl Grip {
         let clip = scroll_view_create(None).expect("CEF could not create a grip");
         clip.set_content_view(Some(&mut View::from(&view)));
         let overlay = overlay(window, View::from(&clip), false);
-        Self { field, dot_width, view, clip, overlay }
+        Self { field, dot_width, view, clip, overlay, behind: Rc::default() }
     }
 
     /// Only the strip shows, but the field starts at the window's edge. Its text line lies below the window.
     fn place(&self, x: Option<i32>, y: i32, height: i32, behind: u32) {
         let x = x.unwrap_or(-Self::WIDTH);
-        self.overlay.set_bounds(Some(&Rect { x, y, width: Self::WIDTH, height }));
+        let moved = move_overlay(&self.overlay, &Rect { x, y, width: Self::WIDTH, height });
+        if self.behind.replace(Some(behind)) == Some(behind) && !moved {
+            return;
+        }
         let insets = Insets { left: -x, right: -Self::FIELD_WIDTH, bottom: -2 * height, ..Default::default() };
         self.view.set_size(Some(&Size { width: Self::WIDTH, height }));
         self.view.set_insets(Some(&insets));
@@ -717,7 +726,7 @@ impl Card {
         let Rect { x, y, width, height } = bounds;
         let shown = between(1, height, open.value);
         let x = if open.value > 0.0 || open.target > 0.0 { x } else { -width };
-        self.overlay.set_bounds(Some(&Rect { x, y, width, height: shown }));
+        move_overlay(&self.overlay, &Rect { x, y, width, height: shown });
         self.view.set_insets(Some(&Insets { bottom: shown - height, ..Default::default() }));
         self.view.layout();
         let (fill, outline) = (theme.card, theme.card_outline);
@@ -733,7 +742,7 @@ impl Card {
         }
         let shown = between(1, width, open.value);
         let x = if closed { -shown } else { window.width - shown };
-        self.overlay.set_bounds(Some(&Rect { x, y: 0, width: shown, height: window.height }));
+        move_overlay(&self.overlay, &Rect { x, y: 0, width: shown, height: window.height });
         self.view.set_insets(Some(&Insets { right: shown - width, ..Default::default() }));
         self.view.layout();
         let (fill, outline) = (theme.card, theme.card_outline);
@@ -838,6 +847,8 @@ struct Ui {
     request_answers: [LabelButton; 2],
     request_card: Card,
     glyphs: Vec<(LabelButton, Glyph)>,
+    /// The color that they're drawn in.
+    glyph_color: Rc<Cell<Option<u32>>>,
     pills: Vec<Rc<Pill>>,
 }
 
@@ -906,6 +917,10 @@ struct Shell {
     typed: String,
     address_text: String,
     visited: Vec<Suggestion>,
+    /// Counts what was looked up in the history, to drop answers that come too late.
+    lookup: u32,
+    /// While an answer is on its way, the steps through the list and whether Enter was pressed after them.
+    waiting_keys: Option<(isize, bool)>,
     /// Of the visited pages, by site.
     visited_icons: HashMap<String, Icon>,
     /// Whether the address bar searches the history.
@@ -945,6 +960,8 @@ struct Shell {
     /// What the history page searches for, and how much it lists.
     history_search: String,
     history_length: usize,
+    /// Like `lookup`, for the history page.
+    history_lookup: u32,
     requests: Vec<Request>,
     /// The request on screen, and since when.
     shown_request: Option<(Request, Instant)>,
@@ -980,6 +997,8 @@ struct Shell {
     placing: bool,
     /// Whether `Action::RenderGathered` is on its way.
     render_due: bool,
+    /// Whether all widgets lost the background that CEF gives them when they're added and when the theme changes.
+    is_cleared: bool,
     last_id: u32,
     window_closing: bool,
     /// What the tab list last got.
@@ -996,6 +1015,7 @@ struct Shell {
 thread_local! {
     /// Of the window that is being worked on, see `windows`.
     static SHELL: RefCell<Shell> = RefCell::default();
+    static READS: RefCell<Vec<thread::JoinHandle<()>>> = RefCell::default();
 }
 
 fn update<T>(change: impl FnOnce(&mut Shell) -> T) -> T {
@@ -1084,14 +1104,25 @@ impl Shell {
         self.visited.iter().cloned().chain(searches).take(SUGGESTIONS).collect()
     }
 
-    fn show_visited(&mut self, visited: Vec<Suggestion>) {
-        let urls = visited.iter().take(HISTORY).map(|page| page.url.as_str());
-        let icons = history::icons(&self.data_dir.join("Default"), urls);
-        self.visited_icons = icons.into_iter().filter_map(|(site, png)| Some((site, Icon::new(&png)?))).collect();
-        self.visited = visited;
+    /// Returns the keys that waited for the answer, or nothing if it comes too late.
+    fn show_visited(
+        &mut self,
+        lookup: u32,
+        visited: &[Suggestion],
+        icons: &BTreeMap<String, Vec<u8>>,
+    ) -> Option<(isize, bool)> {
+        if lookup != self.lookup {
+            return None;
+        }
+        self.visited_icons.retain(|site, _| visited.iter().any(|page| history::site(&page.url) == site));
+        self.visited_icons.extend(icons.iter().filter_map(|(site, png)| Some((site.clone(), Icon::new(png)?))));
+        self.visited = visited.into();
+        self.waiting_keys.take()
     }
 
     fn close_suggestions(&mut self) {
+        self.lookup += 1;
+        self.waiting_keys = None;
         self.history = false;
         self.visited.clear();
         self.visited_icons.clear();
@@ -1206,6 +1237,26 @@ impl Shell {
             }
         }
         asleep
+    }
+
+    /// Everything that changes its place or size.
+    fn motions(&mut self) -> [&mut Motion; 14] {
+        [
+            &mut self.sidebar_width,
+            &mut self.panel_slide,
+            &mut self.rail_slide,
+            &mut self.bar_open,
+            &mut self.suggestions_open,
+            &mut self.downloads_open,
+            &mut self.extensions_open,
+            &mut self.site_open,
+            &mut self.menu.open,
+            &mut self.menu.list_open,
+            &mut self.popup_open,
+            &mut self.request_open,
+            &mut self.question_open,
+            &mut self.find_open,
+        ]
     }
 
     fn is_parked(&self, browser: &Browser) -> bool {
@@ -1389,6 +1440,7 @@ impl Page {
             url,
             title: String::new(),
             icon: None,
+            icon_url: String::new(),
             hidden_since: None,
             capturing: false,
             unloaded: false,
@@ -1709,7 +1761,10 @@ fn insert_tab(page: Page, container: Option<u32>, index: usize) -> Option<u32> {
     let id = update(Shell::next_id);
     let tile = if page.is_chrome() { ui.chrome_tile.clone() } else { Tile::new(&ui.pages) };
     let tab = Tab { id, page, group: None, tile, tiling: None, container };
-    update(|shell| shell.tabs.insert(index, tab));
+    update(|shell| {
+        shell.tabs.insert(index, tab);
+        shell.is_cleared = false;
+    });
     Some(id)
 }
 
@@ -1930,13 +1985,14 @@ pub fn page_left(browser: &Browser) {
         shell.questions.retain(|question| question.browser != id);
         if let Some(page) = shell.page_mut(browser) {
             page.sounds.clear();
+            page.icon_url.clear();
         }
         if shell.search.as_ref().is_some_and(|search| search.browser.identifier() == id) {
             later(Action::CloseFind, 0);
         }
     });
     if !is_unlisted_chrome(browser) {
-        later(Action::Render, 0);
+        render_soon();
     }
 }
 
@@ -2155,6 +2211,7 @@ fn arrange(ui: &Ui, bare: bool) {
         let (from, to) = if hides { (&ui.main, &ui.bar_host) } else { (&ui.bar_host, &ui.main) };
         from.remove_child_view(Some(&mut View::from(&ui.toolbar)));
         to.add_child_view_at(Some(&mut View::from(&ui.toolbar)), 0);
+        update(|shell| shell.is_cleared = false);
     }
     ui.bar_slot.set_visible((hides && !bare) as _);
     let hides_rail = settings::current().hide_rail;
@@ -2170,6 +2227,7 @@ fn arrange(ui: &Ui, bare: bool) {
             ui.rail_host.remove_child_view(Some(&mut rail));
             window.add_child_view_at(Some(&mut rail), RAIL_PLACE);
         }
+        update(|shell| shell.is_cleared = false);
     }
 }
 
@@ -2238,8 +2296,21 @@ pub fn page_title(browser: &Browser, title: String) {
     }
 }
 
-pub fn page_icon(browser: &Browser, png: Vec<u8>) {
+/// Chromium reports the same icon several times for each page, and again for all pages when a mouse is plugged in.
+pub fn icon_changed(browser: &Browser, url: &str) -> bool {
     let _window = windows::enter_of(browser.identifier());
+    update(|shell| {
+        let page = shell.page_mut(browser).filter(|page| page.icon_url != url);
+        page.map(|page| page.icon_url = url.into()).is_some()
+    })
+}
+
+pub fn page_icon(browser: &Browser, url: &str, png: Vec<u8>) {
+    let _window = windows::enter_of(browser.identifier());
+    // The page can have another icon by now.
+    if !update(|shell| shell.page_mut(browser).is_some_and(|page| page.icon_url == url)) {
+        return;
+    }
     let Some(icon) = Icon::new(&png) else { return };
     update(|shell| {
         if let Some(page) = shell.page_mut(browser) {
@@ -2281,8 +2352,13 @@ pub fn page_unloaded(browser: &Browser) {
 }
 
 fn unload_idle() {
+    later(Action::UnloadIdle, IDLE_CHECK_MS);
+    // Each window has a timer, so that one goes on when another closes. But the oldest looks at the pages of all.
+    if windows::ids().first() != Some(&windows::current()) {
+        return;
+    }
     let limit = settings::current().unload_after.map(|minutes| Duration::from_secs(minutes * 60));
-    let idle: Vec<Browser> = update(|shell| {
+    let find = |shell: &mut Shell| {
         let downloading = shell.downloads.iter().filter(|download| download.state == State::Running);
         let waiting: Vec<i32> = downloading
             .map(|download| download.browser)
@@ -2294,10 +2370,12 @@ fn unload_idle() {
             .filter(|page| !page.unloaded && !page.capturing && address::is_web(&page.url))
             .filter_map(|page| page.view.browser())
             .filter(|browser| !waiting.contains(&browser.identifier()))
-            .collect()
-    });
+            .collect::<Vec<Browser>>()
+    };
+    // Pages in different windows can share a process, which only ends if all of them are idle.
+    let mut idle = Vec::new();
+    windows::each(|| idle.extend(update(find)));
     unloading::unload(&idle);
-    later(Action::UnloadIdle, IDLE_CHECK_MS);
 }
 
 pub fn navigation_changed(browser: &Browser) {
@@ -2512,23 +2590,58 @@ fn set_address(text: &str, at_end: bool) {
 }
 
 fn address_edited(text: String) {
-    let Some((shell, _)) = snapshot() else { return };
-    let file = shell.data_dir.join("Default/History");
-    let visited = if shell.history { suggestions::recent(&file, &text) } else { suggestions::visited(&file, &text) };
     let start = text.to_lowercase();
-    let can_search = settings::current().suggest && !shell.history && address::is_search(&text);
-    update(|shell| {
+    let can_search = update(|shell| {
+        let can_search = settings::current().suggest && !shell.history && address::is_search(&text);
         // The last searches stay while they still fit, so the list doesn't flicker.
         shell.searches.retain(|search| can_search && search.starts_with(&start));
-        shell.show_visited(visited);
         shell.chosen = None;
         shell.address_text = text.clone();
         shell.typed = text;
+        can_search
     });
+    look_up();
     if can_search {
         later(Action::FetchSearches, TYPING_MS);
     }
     render();
+}
+
+/// Searches the history on another thread, because a long one takes several frames. The last pages stay until then.
+fn look_up() {
+    let (window, bookmarks) =
+        (windows::current(), suggestions::bookmarked(&SHELL.with_borrow(|shell| shell.typed.clone())));
+    let (lookup, typed, history, profile, known) = update(|shell| {
+        shell.lookup += 1;
+        shell.waiting_keys = Some((0, false));
+        let known: Vec<String> = shell.visited_icons.keys().cloned().collect();
+        (shell.lookup, shell.typed.clone(), shell.history, shell.data_dir.join("Default"), known)
+    });
+    read_aside(move || {
+        let file = profile.join("History");
+        let pages = if history {
+            suggestions::recent(&file, &typed)
+        } else {
+            [bookmarks, suggestions::visited(&file, &typed)].concat()
+        };
+        let urls = pages.iter().take(HISTORY).map(|page| page.url.as_str());
+        let icons = history::icons(&profile, urls.filter(|url| !known.iter().any(|site| site == history::site(url))));
+        post_task(ThreadId::UI, Some(&mut ShowVisited::new(window, lookup, pages, icons)));
+    });
+}
+
+fn read_aside(read: impl FnOnce() + Send + 'static) {
+    READS.with_borrow_mut(|reads| {
+        reads.retain(|read| !read.is_finished());
+        reads.push(thread::spawn(read));
+    });
+}
+
+/// Before CEF shuts down, because its tasks can't be posted meanwhile.
+pub fn finish_reads() {
+    for read in READS.take() {
+        let _ = read.join();
+    }
 }
 
 fn fetch_searches() {
@@ -2561,6 +2674,13 @@ pub fn searches_suggested(typed: &str, searches: Vec<String>) {
 
 /// Moves through the suggestions. Before the first and after the last comes what was typed.
 fn choose_suggestion(step: isize) {
+    let waits = update(|shell| {
+        let keys = shell.waiting_keys.as_mut();
+        keys.map(|(steps, enters)| *steps += if *enters { 0 } else { step }).is_some()
+    });
+    if waits {
+        return;
+    }
     let Some((shell, _)) = snapshot() else { return };
     let suggestions = shell.suggestions();
     let position = shell.chosen.map_or(0, |chosen| chosen + 1) as isize + step;
@@ -2580,6 +2700,13 @@ fn open_suggestion(index: usize) {
 }
 
 fn address_entered(text: &str) {
+    let waits = update(|shell| {
+        let keys = shell.waiting_keys.as_mut().filter(|(steps, _)| *steps != 0);
+        keys.map(|(_, enters)| *enters = true).is_some()
+    });
+    if waits {
+        return;
+    }
     let Some((shell, _)) = snapshot() else { return };
     match shell.chosen.filter(|_| text == shell.address_text) {
         Some(chosen) => open_suggestion(chosen),
@@ -2667,11 +2794,8 @@ fn toggle_history() {
         return;
     }
     set_address("", false);
-    let visited = suggestions::recent(&shell.data_dir.join("Default/History"), "");
-    update(|shell| {
-        shell.history = true;
-        shell.show_visited(visited);
-    });
+    update(|shell| shell.history = true);
+    look_up();
     top_bar::focus_address(&ui);
     render();
 }
@@ -2826,6 +2950,8 @@ fn open_extension(extension: &Extension) {
     });
     render();
     ui.popup_pages.add_child_view(Some(&mut View::from(&view)));
+    // It only gets its size from here.
+    animate();
 }
 
 pub fn popup_sized(width: i32, height: i32) {
@@ -2943,13 +3069,19 @@ fn send_to_all(page: pages::Page, script: &str) {
 }
 
 fn send_history() {
-    let Some((shell, _)) = snapshot() else { return };
-    let profile = shell.data_dir.join("Default");
-    let mut visits = history::visits(&profile, &shell.history_search, shell.history_length + 1);
-    let more = visits.len() > shell.history_length;
-    visits.truncate(shell.history_length);
-    let icons = history::icons(&profile, visits.iter().map(|visit| visit.url.as_str()));
-    send(&shell, pages::Page::History, &pages::history_script(&shell.history_search, &visits, &icons, more));
+    let window = windows::current();
+    let (lookup, search, length, profile) = update(|shell| {
+        shell.history_lookup += 1;
+        (shell.history_lookup, shell.history_search.clone(), shell.history_length, shell.data_dir.join("Default"))
+    });
+    read_aside(move || {
+        let mut visits = history::visits(&profile, &search, length + 1);
+        let more = visits.len() > length;
+        visits.truncate(length);
+        let icons = history::icons(&profile, visits.iter().map(|visit| visit.url.as_str()));
+        let script = pages::history_script(&search, &visits, &icons, more);
+        post_task(ThreadId::UI, Some(&mut ShowHistory::new(window, lookup, script)));
+    });
 }
 
 fn never_script() -> String {
@@ -3637,6 +3769,10 @@ fn run(action: Action) {
             update(|shell| shell.render_due = false);
             render();
         }
+        Action::ThemeChanged => {
+            update(|shell| shell.is_cleared = false);
+            render_soon();
+        }
         Action::SidebarSpace
         | Action::TabsEdge
         | Action::BarEdge
@@ -3654,6 +3790,19 @@ fn later(action: Action, delay_ms: i64) {
 
 fn later_in(window: u32, action: Action, delay_ms: i64) {
     post_delayed_task(ThreadId::UI, Some(&mut RunAction::new(window, action)), delay_ms);
+}
+
+/// CEF moves a widget even to where it is already, and that would take half of each frame. Returns whether it moved.
+fn move_overlay(overlay: &OverlayController, to: &Rect) -> bool {
+    // CEF cuts this off at the window's edges, and leaves nothing of what lies outside.
+    let now = overlay.bounds();
+    let is_there = (now.x, now.y, now.width, now.height) == (to.x, to.y, to.width, to.height);
+    let stays_away = now.width == 0 && to.x + to.width <= 0;
+    let moves = !is_there && !stays_away;
+    if moves {
+        overlay.set_bounds(Some(to));
+    }
+    moves
 }
 
 fn uncover(ui: &Ui) {
@@ -3698,40 +3847,26 @@ fn render_soon() {
 fn frame() {
     let reduced_motion = command_line_get_global()
         .is_some_and(|line| line.has_switch(Some(&CefString::from("force-prefers-reduced-motion"))) != 0);
-    let Some((share, mut moving, closed)) = update(|shell| {
+    let Some((share, sliding, closed)) = update(|shell| {
         let seconds = shell.last_frame.replace(Instant::now())?.elapsed().as_secs_f32();
         let share = if reduced_motion { 1.0 } else { 1.0 - (-seconds / EASE_SECONDS).exp() };
         let visible = (shell.panel_visible(), shell.rail_visible());
-        let panels_moving = shell.panel_slide.step(share)
-            | shell.rail_slide.step(share)
-            | shell.bar_open.step(share)
-            | shell.suggestions_open.step(share)
-            | shell.downloads_open.step(share)
-            | shell.extensions_open.step(share)
-            | shell.site_open.step(share)
-            | shell.menu.open.step(share)
-            | shell.menu.list_open.step(share)
-            | shell.popup_open.step(share)
-            | shell.request_open.step(share)
-            | shell.question_open.step(share)
-            | shell.find_open.step(share);
+        let sliding = shell.motions().into_iter().fold(false, |sliding, motion| motion.step(share) | sliding);
         let closed = visible != (shell.panel_visible(), shell.rail_visible());
-        Some((share, shell.sidebar_width.step(share) | panels_moving, closed))
+        Some((share, sliding, closed))
     }) else {
         return;
     };
     let Some((shell, ui)) = snapshot() else {
         return;
     };
-    for pill in shell.pills() {
-        moving |= pill.step(share);
-    }
+    let moving = shell.pills().iter().fold(sliding, |moving, pill| pill.step(share) | moving);
     let placing = update(|shell| {
         if !moving {
             shell.last_frame = None;
         }
         let placing = shell.placing;
-        shell.placing &= moving;
+        shell.placing &= sliding;
         placing
     });
     if closed {
@@ -3781,6 +3916,35 @@ fn clear_backgrounds(panel: &Panel) {
             clear_backgrounds(&panel);
         }
     }
+}
+
+fn clear_all_backgrounds(ui: &Ui) {
+    clear_backgrounds(&Panel::from(&ui.window));
+    for root in [
+        &ui.sidebar,
+        &ui.backdrop,
+        &ui.panel,
+        &ui.toggle_rail_pill.view,
+        &ui.bar_card.view,
+        &ui.rail_card.view,
+        &ui.suggestion_card.view,
+        &ui.download_card.view,
+        &ui.extension_card.view,
+        &ui.popup_card.view,
+        &ui.request_card.view,
+        &ui.question.card.view,
+        ui.find.root(),
+        &ui.group_editor.card.view,
+        &ui.grips[0].view,
+        &ui.grips[1].view,
+    ] {
+        root.set_background_color(0);
+        clear_backgrounds(root);
+    }
+    for button in [&ui.tabs_edge.0, &ui.beside_tabs.0, &ui.bar_edge.0, &ui.rail_edge.0] {
+        button.set_background_color(0);
+    }
+    ui.grips.iter().chain(ui.tiles.grips.iter()).for_each(|grip| grip.behind.set(None));
 }
 
 /// The picture of an extension, which takes long to decode.
@@ -3884,35 +4048,11 @@ fn render() {
     let theme = theme(&ui.sidebar);
 
     ui.window.set_background_color(theme.frame);
-    clear_backgrounds(&Panel::from(&ui.window));
-    for root in [
-        &ui.sidebar,
-        &ui.backdrop,
-        &ui.panel,
-        &ui.toggle_rail_pill.view,
-        &ui.bar_card.view,
-        &ui.rail_card.view,
-        &ui.suggestion_card.view,
-        &ui.download_card.view,
-        &ui.extension_card.view,
-        &ui.popup_card.view,
-        &ui.request_card.view,
-        &ui.question.card.view,
-        ui.find.root(),
-        &ui.group_editor.card.view,
-        &ui.grips[0].view,
-        &ui.grips[1].view,
-    ] {
-        root.set_background_color(0);
-        clear_backgrounds(root);
+    if !update(|shell| std::mem::replace(&mut shell.is_cleared, true)) {
+        clear_all_backgrounds(&ui);
     }
-    if shell.pinned.panel {
-        // It covers some of the page while it moves aside for the rail.
-        ui.panel.set_background_color(theme.frame);
-    }
-    for button in [&ui.tabs_edge.0, &ui.beside_tabs.0, &ui.bar_edge.0, &ui.rail_edge.0] {
-        button.set_background_color(0);
-    }
+    // It covers some of the page while it moves aside for the rail.
+    ui.panel.set_background_color(if shell.pinned.panel { theme.frame } else { 0 });
     if let Some(cover) = ui.cover.contents_view() {
         cover.set_background_color(theme.sheet);
     }
@@ -3929,9 +4069,11 @@ fn render() {
     let shown = shell.shown_ids();
     shell.tabs.iter().filter(|tab| !shown.contains(&tab.id)).for_each(|tab| free_focus(&ui, &tab.page));
     tiles::render(&shell, &ui, theme);
-    for (button, glyph) in &ui.glyphs {
-        button.set_image(ButtonState::NORMAL, paint::glyph(glyph, theme.foreground).as_mut());
-        button.set_image(ButtonState::DISABLED, paint::glyph(glyph, fade(theme.foreground, 0.35)).as_mut());
+    if ui.glyph_color.replace(Some(theme.foreground)) != Some(theme.foreground) {
+        for (button, glyph) in &ui.glyphs {
+            button.set_image(ButtonState::NORMAL, paint::glyph(glyph, theme.foreground).as_mut());
+            button.set_image(ButtonState::DISABLED, paint::glyph(glyph, fade(theme.foreground, 0.35)).as_mut());
+        }
     }
 
     for tab in &shell.tabs {
@@ -4035,40 +4177,46 @@ fn render() {
         row.url.set_enabled_text_colors(fade(theme.foreground, 0.7));
     }
 
-    let downloads = shell.listed_downloads();
-    for (index, row) in ui.download_rows.iter().enumerate() {
-        let download = downloads.get(index);
-        row.pill.view.set_visible(download.is_some() as _);
-        let Some(download) = download else { continue };
-        let (name, status) = (download.name(), download.status());
-        set_label(&row.name, &name);
-        set_label(&row.status, &status);
-        row.status.set_enabled_text_colors(fade(theme.foreground, 0.7));
-        row.name.set_accessible_name(Some(&CefString::from(format!("{name}, {status}").as_str())));
-        let running = download.state == State::Running;
-        let remove = CefString::from(if running { "Cancel Download" } else { "Remove from List" });
-        row.remove.set_accessible_name(Some(&remove));
-        row.remove.set_tooltip_text(Some(&remove));
+    // Their buttons work until the card is closed.
+    if shell.show_downloads || shell.downloads_open.value > 0.0 {
+        let downloads = shell.listed_downloads();
+        for (index, row) in ui.download_rows.iter().enumerate() {
+            let download = downloads.get(index);
+            row.pill.view.set_visible(download.is_some() as _);
+            let Some(download) = download else { continue };
+            let (name, status) = (download.name(), download.status());
+            set_label(&row.name, &name);
+            set_label(&row.status, &status);
+            row.status.set_enabled_text_colors(fade(theme.foreground, 0.7));
+            row.name.set_accessible_name(Some(&CefString::from(format!("{name}, {status}").as_str())));
+            let running = download.state == State::Running;
+            let remove = CefString::from(if running { "Cancel Download" } else { "Remove from List" });
+            row.remove.set_accessible_name(Some(&remove));
+            row.remove.set_tooltip_text(Some(&remove));
+        }
     }
-    let extension_icon = |png: &[u8]| extension_image(png).or_else(|| paint::glyph(paint::PUZZLE, theme.foreground));
-    let badge = |id: &str| shell.badges.get(id).map(String::as_str).unwrap_or_default();
-    let with_badge = |name: &str, badge: &str| {
-        CefString::from(if badge.is_empty() { name.into() } else { format!("{name}, {badge}") }.as_str())
-    };
-    for (index, row) in ui.extension_rows.iter().enumerate() {
-        let extension = shell.extensions.get(index);
-        row.pill.view.set_visible(extension.is_some() as _);
-        let Some(Extension { id, name, icon, .. }) = extension else { continue };
-        let is_pinned = shell.pinned_extensions.iter().any(|pinned| pinned.id == *id);
-        let pin_name = CefString::from(if is_pinned { "Unpin from Top Bar" } else { "Pin to Top Bar" });
-        row.pin_pill.choose(is_pinned);
-        row.pin.set_accessible_name(Some(&pin_name));
-        row.pin.set_tooltip_text(Some(&pin_name));
-        row.name.set_image(ButtonState::NORMAL, extension_icon(icon).as_mut());
-        set_label(&row.name, name);
-        set_label(&row.badge, badge(id));
-        row.badge.set_enabled_text_colors(fade(theme.foreground, 0.7));
-        row.name.set_accessible_name(Some(&with_badge(name, badge(id))));
+    if shell.show_extensions || shell.extensions_open.value > 0.0 {
+        let extension_icon =
+            |png: &[u8]| extension_image(png).or_else(|| paint::glyph(paint::PUZZLE, theme.foreground));
+        let badge = |id: &str| shell.badges.get(id).map(String::as_str).unwrap_or_default();
+        let with_badge = |name: &str, badge: &str| {
+            CefString::from(if badge.is_empty() { name.into() } else { format!("{name}, {badge}") }.as_str())
+        };
+        for (index, row) in ui.extension_rows.iter().enumerate() {
+            let extension = shell.extensions.get(index);
+            row.pill.view.set_visible(extension.is_some() as _);
+            let Some(Extension { id, name, icon, .. }) = extension else { continue };
+            let is_pinned = shell.pinned_extensions.iter().any(|pinned| pinned.id == *id);
+            let pin_name = CefString::from(if is_pinned { "Unpin from Top Bar" } else { "Pin to Top Bar" });
+            row.pin_pill.choose(is_pinned);
+            row.pin.set_accessible_name(Some(&pin_name));
+            row.pin.set_tooltip_text(Some(&pin_name));
+            row.name.set_image(ButtonState::NORMAL, extension_icon(icon).as_mut());
+            set_label(&row.name, name);
+            set_label(&row.badge, badge(id));
+            row.badge.set_enabled_text_colors(fade(theme.foreground, 0.7));
+            row.name.set_accessible_name(Some(&with_badge(name, badge(id))));
+        }
     }
     send_settings(&shell);
     ui.sidebar_space.set_visible(!shell.pinned.tabs as _);
@@ -4085,7 +4233,11 @@ fn render() {
 
     ui.window.layout();
     place(&shell, &ui);
-    animate();
+    if update(|shell| shell.motions().iter().any(|motion| motion.value != motion.target)) {
+        animate();
+    } else {
+        animate_buttons();
+    }
 }
 
 fn show_question() {
@@ -4136,14 +4288,14 @@ fn place(shell: &Shell, ui: &Ui) {
         [&ui.pin_tabs, &ui.new_group, &ui.tab_menu].iter().for_each(|button| button.set_state(ButtonState::NORMAL));
     }
 
-    ui.sidebar_overlay.set_bounds(Some(&Rect { x: 0, y: 0, width, height }));
+    move_overlay(&ui.sidebar_overlay, &Rect { x: 0, y: 0, width, height });
     ui.sidebar.layout();
     ui.tab_list.place(shell, width, expanded_width);
     // Only the right corners show. The inset pushes the left ones out of the overlay, which CEF cuts off at the
     // window's edge. The whole overlay stays outside the window while the bar is closed or pinned.
     let shape_width = expanded_width + CARD_RADIUS;
     let x = if collapsed || shell.pinned.tabs || shell.bare { -width } else { 0 };
-    ui.backdrop_overlay.set_bounds(Some(&Rect { x, y: 0, width, height }));
+    move_overlay(&ui.backdrop_overlay, &Rect { x, y: 0, width, height });
     ui.backdrop.set_insets(Some(&Insets { left: width - shape_width, ..Default::default() }));
     ui.backdrop.layout();
     if x == 0 {
@@ -4167,13 +4319,16 @@ fn place(shell: &Shell, ui: &Ui) {
     if shell.filling.is_some_and(|browser| shell.is_in_app(browser)) {
         ui.panel_overlay.set_bounds(Some(&Rect { x: 0, y: 0, width: window.width, height }));
         ui.panel.set_insets(Some(&Insets { left: -GAP, right: -GAP / 2, bottom: -GAP, top: 0 }));
+        ui.panel.layout();
     } else {
         let x = if shell.bare { -shown } else { x };
-        ui.panel_overlay.set_bounds(Some(&Rect { x, y: 0, width: shown, height }));
-        ui.panel.set_insets(Some(&Insets { right: shown - panel_width, ..Default::default() }));
+        let moved = move_overlay(&ui.panel_overlay, &Rect { x, y: 0, width: shown, height });
+        if moved || shell.panel_visible() {
+            ui.panel.set_insets(Some(&Insets { right: shown - panel_width, ..Default::default() }));
+            ui.panel.layout();
+        }
     }
-    ui.panel.layout();
-    if !shell.pinned.panel {
+    if !shell.pinned.panel && shell.panel_visible() {
         ui.panel_shape.draw(Rounded {
             width: panel_width,
             height,
@@ -4189,9 +4344,9 @@ fn place(shell: &Shell, ui: &Ui) {
     let away = Rect { x: -1, y: 0, width: 1, height: 1 };
     let strip = Rect { x: edge, y: CARD_RADIUS, width: Grip::WIDTH, height: height - 2 * CARD_RADIUS };
     let waiting = floating && !shell.on_tabs_edge;
-    ui.tabs_edge.1.set_bounds(Some(if waiting { &strip } else { &away }));
+    move_overlay(&ui.tabs_edge.1, if waiting { &strip } else { &away });
     let around = Rect { x: 0, y: 0, ..window.clone() };
-    ui.beside_tabs.1.set_bounds(Some(if floating && shell.on_tabs_edge { &around } else { &away }));
+    move_overlay(&ui.beside_tabs.1, if floating && shell.on_tabs_edge { &around } else { &away });
     let behind = if floating { theme.card } else { theme.frame };
     let tabs_grip = (tabs_open && !waiting).then_some(edge);
     let panel_open = shell.open_app.is_some() && shell.panel_slide.value == 1.0 && !shell.bare;
@@ -4210,7 +4365,7 @@ fn place(shell: &Shell, ui: &Ui) {
     let prompt = Rect { x: prompt_x, y: window.height / 5, width: prompt_width, height: TOP_BAR_HEIGHT };
     let is_hidden = shell.hides_bar() && shell.bar_open.target == 0.0;
     let bar_edge = Rect { height: GAP, ..bar.clone() };
-    ui.bar_edge.1.set_bounds(Some(if is_hidden { &bar_edge } else { &away }));
+    move_overlay(&ui.bar_edge.1, if is_hidden { &bar_edge } else { &away });
     ui.bar_card.place(theme, if shell.prompt.is_some() { prompt } else { bar }, shell.bar_open);
 
     ui.page_corners.place(&ui.main, &window, shell.has_sheet(), window.width);
@@ -4223,7 +4378,7 @@ fn place(shell: &Shell, ui: &Ui) {
     ui.rail_card.place_at_edge(theme, &window, BAR_WIDTH, floating_rail);
     let is_hidden = shell.hides_rail() && shell.rail_slide.target == 0.0;
     let rail_edge = Rect { x: window.width - GAP, y: 0, width: GAP, height: window.height };
-    ui.rail_edge.1.set_bounds(Some(if is_hidden { &rail_edge } else { &away }));
+    move_overlay(&ui.rail_edge.1, if is_hidden { &rail_edge } else { &away });
     let hidden = if rail_floats { 0 } else { between(BAR_WIDTH, 0, shell.rail_slide.value) };
     for icon in (0..ui.rail.child_view_count() as i32).filter_map(|index| ui.rail.child_view_at(index)) {
         icon.set_position(Some(&Point { x: hidden, y: icon.position().y }));
@@ -4237,7 +4392,7 @@ fn place(shell: &Shell, ui: &Ui) {
     let bar_shown = if shell.prompt.is_some() { 0.0 } else { shell.bar_open.value };
     let raise = if hides_button { between(TOP_BAR_HEIGHT, 0, bar_shown) } else { 0 };
     let button = Rect { x, y: GAP - 2 - raise, width: button_width, height: ROW_HEIGHT };
-    ui.toggle_rail_overlay.set_bounds(Some(&button));
+    move_overlay(&ui.toggle_rail_overlay, &button);
 
     let (bar, places) = (ui.top_bar.bounds(), &shell.top_bar.places);
     let bar = Rect { x: bar.x - window.x, y: bar.y - window.y, ..bar };
@@ -4265,8 +4420,14 @@ fn place(shell: &Shell, ui: &Ui) {
     // A hidden top bar lies outside the window, and its buttons with it.
     let width = (shell.popup_size.width + 2 * GAP).min(right - GAP).max(1);
     let height = (shell.popup_size.height + 2 * GAP).min(window.height - y - GAP);
-    // Its page needs a size to load, even before the card opens.
-    ui.popup_card.lay_out(theme, Rect { x: right - width, y, width, height }, shell.popup_open);
+    let popup = Rect { x: right - width, y, width, height };
+    if shell.popup.is_some() {
+        // Its page needs a size to load, even before the card opens.
+        ui.popup_card.closed.set(false);
+        ui.popup_card.lay_out(theme, popup, shell.popup_open);
+    } else {
+        ui.popup_card.place(theme, popup, shell.popup_open);
+    }
 
     let shown = shell.shown_tabs();
     let page_of = |browser: Option<i32>| {
@@ -4744,6 +4905,7 @@ fn build(window: &Window) -> Ui {
         backdrop_overlay,
         sidebar_overlay,
         glyphs,
+        glyph_color: Rc::default(),
         pills,
         rail_gap,
         toggle_rail,
@@ -4831,6 +4993,53 @@ wrap_task! {
 }
 
 wrap_task! {
+    struct ShowVisited {
+        window: u32,
+        lookup: u32,
+        pages: Vec<Suggestion>,
+        icons: BTreeMap<String, Vec<u8>>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let Some(_window) = windows::enter(self.window) else { return };
+            let mut pages = self.pages.clone();
+            if !SHELL.with_borrow(|shell| shell.history) {
+                pages.retain(|page| page.bookmarked || !bookmarks::has(&page.url));
+            }
+            let Some((steps, enters)) = update(|shell| shell.show_visited(self.lookup, &pages, &self.icons)) else {
+                return;
+            };
+            if steps == 0 {
+                render();
+                return;
+            }
+            choose_suggestion(steps);
+            if enters {
+                address_entered(&SHELL.with_borrow(|shell| shell.address_text.clone()));
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct ShowHistory {
+        window: u32,
+        lookup: u32,
+        script: String,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let Some(_window) = windows::enter(self.window) else { return };
+            if let Some((shell, _)) = snapshot().filter(|(shell, _)| shell.history_lookup == self.lookup) {
+                send(&shell, pages::Page::History, &self.script);
+            }
+        }
+    }
+}
+
+wrap_task! {
     struct RunAction {
         window: u32,
         action: Action,
@@ -4902,7 +5111,7 @@ wrap_panel_delegate! {
 
     impl ViewDelegate {
         fn on_theme_changed(&self, _view: Option<&mut View>) {
-            later_in(self.window, Action::Render, 0);
+            later_in(self.window, Action::ThemeChanged, 0);
         }
     }
 
@@ -5143,6 +5352,19 @@ mod tests {
 
     fn extension(id: &str, name: &str, on: bool) -> Extension {
         Extension { id: id.into(), name: name.into(), icon: vec![1, 2], on }
+    }
+
+    #[test]
+    fn late_answers_from_the_history_are_dropped() {
+        let found = [Suggestion::search("found")];
+        let mut shell = Shell { lookup: 2, waiting_keys: Some((1, true)), ..Default::default() };
+        assert_eq!(shell.show_visited(1, &found, &BTreeMap::new()), None, "the user typed on");
+        assert_eq!(shell.show_visited(2, &found, &BTreeMap::new()), Some((1, true)));
+        assert_eq!(shell.visited, found);
+
+        shell.close_suggestions();
+        assert_eq!(shell.show_visited(2, &found, &BTreeMap::new()), None, "the list is closed");
+        assert!(shell.visited.is_empty());
     }
 
     #[test]

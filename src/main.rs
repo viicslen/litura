@@ -163,6 +163,7 @@ fn main() {
     // Only now is it certain that no other process uses the folder.
     containers::clean_up(&folder);
     run_message_loop();
+    shell::finish_reads();
     shutdown();
     containers::clean_up(&folder);
     private::end();

@@ -48,14 +48,13 @@ impl Suggestion {
     }
 }
 
-/// Bookmarks come before other visited pages.
-pub fn visited(history: &Path, typed: &str) -> Vec<Suggestion> {
+pub fn bookmarked(typed: &str) -> Vec<Suggestion> {
     let bookmarks = bookmarks::matching(typed).into_iter();
-    let mut pages: Vec<Suggestion> =
-        bookmarks.map(|known| Suggestion { bookmarked: true, ..Suggestion::page(known.url, known.title) }).collect();
-    let visited = read(history, |database| find(database, typed));
-    pages.extend(visited.into_iter().filter(|page| !bookmarks::has(&page.url)));
-    pages
+    bookmarks.map(|known| Suggestion { bookmarked: true, ..Suggestion::page(known.url, known.title) }).collect()
+}
+
+pub fn visited(history: &Path, typed: &str) -> Vec<Suggestion> {
+    read(history, |database| find(database, typed))
 }
 
 /// The last visited pages with every typed word in their address or title.
@@ -107,15 +106,16 @@ fn find(database: &Connection, typed: &str) -> rusqlite::Result<Vec<Suggestion>>
         return Ok(Vec::new());
     }
     let searches = [Search::Google, Search::DuckDuckGo, Search::Brave, Search::Bing].map(Search::results);
+    // The words come first, because they rule out most pages and SQLite then skips the other checks.
     let mut query = database.prepare(&format!(
-        "SELECT url, title FROM urls WHERE hidden = 0 AND url NOT LIKE 'litura:%'{}{}
+        "SELECT url, title FROM urls WHERE hidden = 0{} AND url NOT LIKE 'litura:%'{}
          ORDER BY instr(replace(lower(url), '://www.', '://'), '://' || ?) > 0 DESC,
                   visit_count DESC, last_visit_time DESC
          LIMIT {FROM_HISTORY}",
-        " AND instr(url, ?) != 1".repeat(searches.len()),
-        has_words(&words)
+        has_words(&words),
+        " AND instr(url, ?) != 1".repeat(searches.len())
     ))?;
-    let values = searches.into_iter().chain(words.iter().copied()).chain([words[0]]);
+    let values = words.iter().copied().chain(searches).chain([words[0]]);
     query.query_map(params_from_iter(values), |row| Ok(Suggestion::page(row.get(0)?, row.get(1)?)))?.collect()
 }
 

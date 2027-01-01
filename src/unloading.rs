@@ -178,10 +178,15 @@ wrap_render_process_handler! {
         fn on_context_created(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             context: Option<&mut V8Context>,
         ) {
             let Some(context) = context else { return };
+            // Each extension in the page has a context of its own, and sees the same elements.
+            let own = frame.and_then(|frame| frame.v8_context());
+            if own.is_some_and(|mut own| context.is_same(Some(&mut own)) == 0) {
+                return;
+            }
             let mut is_busy = None;
             context.eval(Some(&CefString::from(WATCH)), None, 0, Some(&mut is_busy), Some(&mut None));
             let mut report = None;
